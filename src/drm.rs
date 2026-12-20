@@ -12,7 +12,7 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, VrrSupport,
+            DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, VrrSupport,
             compositor::{FrameError, FrameFlags, PrimaryPlaneElement},
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
@@ -224,7 +224,7 @@ pub fn init(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let clock = Instant::now();
     let mut attempt = 1;
-    let (session, session_notifier, path, fd) = loop {
+    let (session, session_notifier, path, fd, device, drm_notifier) = loop {
         match take_seat(state.config.backend.drm_device.clone()) {
             Ok(taken) => break taken,
             Err(error) if attempt < SEAT_ATTEMPTS => {
@@ -238,7 +238,6 @@ pub fn init(
     let node = DrmNode::from_path(&path)?;
     info!(device = %path.display(), "using DRM device");
 
-    let (device, drm_notifier) = DrmDevice::new(fd.clone(), true)?;
     if supports_syncobj_eventfd(&fd) {
         state.drm_syncobj_state = Some(DrmSyncobjState::new::<Paw2>(
             &state.display_handle,
@@ -476,12 +475,13 @@ pub fn init(
 /// SDDM hands the seat over asynchronously while its Wayland greeter is torn
 /// down, and the first login after boot loses that race: the session exits
 /// before it draws anything and the greeter comes straight back. Waiting it out
-/// costs a second in the worst case and saves logging in twice.
+/// costs a second in the worst case and saves logging in twice. LightDM loses
+/// it one step later: the GPU opens, but its X greeter still holds DRM master.
 // ponytail: a fixed budget; make it adaptive only if a slower machine needs more.
 const SEAT_ATTEMPTS: u32 = 10;
 const SEAT_RETRY: Duration = Duration::from_millis(100);
 
-/// Take the seat and open the GPU, as one unit.
+/// Take the seat, open the GPU and become its DRM master, as one unit.
 ///
 /// Session and notifier are returned together on purpose: the notifier holds
 /// the only strong reference to the seat, so a caller that retries has to drop
@@ -489,7 +489,14 @@ const SEAT_RETRY: Duration = Duration::from_millis(100);
 fn take_seat(
     configured: Option<PathBuf>,
 ) -> Result<
-    (LibSeatSession, LibSeatSessionNotifier, PathBuf, DrmDeviceFd),
+    (
+        LibSeatSession,
+        LibSeatSessionNotifier,
+        PathBuf,
+        DrmDeviceFd,
+        DrmDevice,
+        DrmDeviceNotifier,
+    ),
     Box<dyn std::error::Error>,
 > {
     let (mut session, notifier) = LibSeatSession::new()?;
@@ -498,12 +505,9 @@ fn take_seat(
         &path,
         OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
     )?;
-    Ok((
-        session,
-        notifier,
-        path,
-        DrmDeviceFd::new(DeviceFd::from(fd)),
-    ))
+    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let (device, drm_notifier) = DrmDevice::new(fd.clone(), true)?;
+    Ok((session, notifier, path, fd, device, drm_notifier))
 }
 
 fn select_device(session: &LibSeatSession, configured: Option<PathBuf>) -> io::Result<PathBuf> {

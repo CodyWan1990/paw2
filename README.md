@@ -56,7 +56,25 @@ with [Starting Paw2](#starting-paw2).
 
 ## Install on Fedora
 
-Install the build and runtime dependencies:
+The Fedora script builds an RPM from your checkout and installs it with its
+dependencies, like `makepkg -si` does on Arch:
+
+```sh
+sudo dnf install git
+git clone https://github.com/CodyWan1990/paw2.git
+cd paw2/packaging/fedora
+./build.sh
+```
+
+It asks for your password to install dependencies and the finished package.
+To update later, run `git pull && ./build.sh` from the same directory; remove
+it with `sudo dnf remove paw2`. If you installed Paw2 by hand before, delete
+`/usr/local/bin/paw2` first so the old binary doesn't shadow the package.
+Continue with [Starting Paw2](#starting-paw2).
+
+## Install on other distributions
+
+Install the equivalent of these Fedora packages:
 
 ```sh
 sudo dnf install cargo gcc pkgconf-pkg-config \
@@ -66,10 +84,6 @@ sudo dnf install cargo gcc pkgconf-pkg-config \
   xorg-x11-server-Xwayland xdg-desktop-portal xdg-desktop-portal-gtk \
   xdg-desktop-portal-wlr grim slurp
 ```
-
-If you use another distribution, install the equivalent development libraries
-plus XWayland, `xdg-desktop-portal-wlr`, GNOME Keyring, `grim`, and `slurp`,
-then follow the same steps.
 
 Build a release binary from the repository root:
 
