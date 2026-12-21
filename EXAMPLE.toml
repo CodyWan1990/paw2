@@ -120,8 +120,10 @@ opacity = 0.95
 # Titlebars Paw2 draws above windows: the title, a button that floats or
 # tiles the window, and a close button. Drag one to move its window,
 # double-click it to float or tile. The focused window's bar takes
-# focus_ring_color. Apps that draw their own header bar, such as GTK ones,
-# keep it and get no second bar. Height from 16 to 48. Default: false.
+# focus_ring_color. Off, windows have no titlebar at all: apps are still told
+# Paw2 decorates them, so kitty, Qt and GTK3 apps drop theirs. Apps with a
+# header bar built in (libadwaita) keep it either way and never get a second
+# bar. Height from 16 to 48. Default: false.
 titlebars = true
 titlebar_height = 24
 titlebar_color = "#1f1f24"

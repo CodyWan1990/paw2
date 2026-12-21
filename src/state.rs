@@ -52,6 +52,7 @@ use smithay::{
         },
         shell::{
             wlr_layer::WlrLayerShellState,
+            kde::decoration::KdeDecorationState,
             xdg::{XdgShellState, decoration::XdgDecorationState, dialog::XdgDialogState},
         },
         shm::ShmState,
@@ -83,6 +84,8 @@ pub struct Paw2 {
     pub seat: Seat<Self>,
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
+    /// KDE's legacy decoration protocol, the only one GTK3 reads; kept for its handler.
+    pub kde_decoration_state: KdeDecorationState,
     pub xwayland_shell_state: XWaylandShellState,
     pub xwm: Option<X11Wm>,
     pub layer_shell_state: WlrLayerShellState,
@@ -160,8 +163,13 @@ impl Paw2 {
         let compositor_state = CompositorState::new::<Self>(&display_handle);
         let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
         XdgDialogState::new::<Self>(&display_handle);
-        // Answered in `decoration`: Paw2 draws titlebars for apps that ask.
+        // Answered in `decoration`: apps never draw their own titlebars; Paw2 draws one when
+        // `appearance.titlebars` is on.
         XdgDecorationState::new::<Self>(&display_handle);
+        let kde_decoration_state = KdeDecorationState::new::<Self>(
+            &display_handle,
+            smithay::reexports::wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode::Server,
+        );
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let layer_shell_state = WlrLayerShellState::new::<Self>(&display_handle);
         let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
@@ -241,6 +249,7 @@ impl Paw2 {
             seat,
             compositor_state,
             xdg_shell_state,
+            kde_decoration_state,
             xwayland_shell_state,
             xwm: None,
             layer_shell_state,

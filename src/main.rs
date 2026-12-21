@@ -307,7 +307,6 @@ fn reload_config(state: &mut Paw2, config_watcher: &mut config::ConfigWatcher) {
             state.set_middle_click_paste(state.config.input.middle_click_paste);
             state.reconcile_scratchpads();
             state.reconcile_tab_grouping();
-            state.reconcile_decorations();
             state.relayout(true);
             drm::redraw(state);
             state.ipc.publish_config(
