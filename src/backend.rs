@@ -76,7 +76,7 @@ pub fn init(
             }
             WinitEvent::Input(event) => state.process_input(event),
             WinitEvent::Redraw => {
-                let frame_duration = std::time::Duration::from_secs_f64(1.0 / 60.0);
+                let frame_duration = crate::drm::frame_duration(&output);
                 let frame_target = state.clock.now() + frame_duration;
                 state.pre_repaint(&output, frame_target);
                 let damage = Rectangle::from_size(backend.window_size());

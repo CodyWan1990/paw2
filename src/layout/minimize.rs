@@ -87,10 +87,17 @@ impl Paw2 {
                 .add(minimized.window.clone(), minimized.floating),
         }
         if let Some(output) = &output {
-            self.focus_output_by_name(output);
-            self.activate_workspace(output, minimized.workspace);
+            self.scroller.focused_output = Some(output.clone());
+            self.scroller.focused_scratchpad = None;
+            if let Some(monitor) = self.scroller.monitor_mut(output)
+                && minimized.workspace < WORKSPACE_COUNT
+                && monitor.active_workspace != minimized.workspace
+            {
+                monitor.active_workspace = minimized.workspace;
+                self.workspace_state
+                    .set_active(output, minimized.workspace);
+            }
         }
-        self.relayout(true);
         self.focus_window(&minimized.window);
         self.ipc.touch();
         crate::drm::redraw(self);

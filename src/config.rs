@@ -4,6 +4,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -610,7 +611,6 @@ impl Config {
 
     pub fn action(&self, modifiers: &ModifiersState, keysym: Keysym) -> Option<Action> {
         self.triggered(modifiers, BindingTrigger::Key(keysym))
-            .filter(|action| self.layout.tab_grouping || !action.is_tab_grouping())
     }
 
     pub fn wheel_action(
@@ -619,18 +619,18 @@ impl Config {
         direction: ScrollDirection,
     ) -> Option<Action> {
         self.triggered(modifiers, BindingTrigger::Wheel(direction))
-            .filter(|action| self.layout.tab_grouping || !action.is_tab_grouping())
     }
 
     pub fn tab_group_drag(&self, modifiers: &ModifiersState, button: u32) -> bool {
-        self.layout.tab_grouping
-            && self.triggered(modifiers, BindingTrigger::Button(button))
-                == Some(Action::TabGroupDrag)
+        self.triggered(modifiers, BindingTrigger::Button(button)) == Some(Action::TabGroupDrag)
     }
 
     fn triggered(&self, modifiers: &ModifiersState, trigger: BindingTrigger) -> Option<Action> {
         self.bindings.iter().find_map(|(binding, action)| {
-            (binding.trigger == trigger && binding.matches_modifiers(modifiers)).then_some(*action)
+            (binding.trigger == trigger
+                && binding.matches_modifiers(modifiers)
+                && (self.layout.tab_grouping || !action.is_tab_grouping()))
+            .then_some(*action)
         })
     }
 
@@ -678,28 +678,24 @@ fn theme_requires_restart(current: &ThemeConfig, updated: &ThemeConfig) -> bool 
 }
 
 fn monitors_require_restart(current: &[MonitorConfig], updated: &[MonitorConfig]) -> bool {
-    let common_order = |left: &[MonitorConfig], right: &[MonitorConfig]| {
-        left.iter()
-            .filter(|monitor| {
-                right
-                    .iter()
-                    .any(|candidate| candidate.connector == monitor.connector)
-            })
-            .map(|monitor| monitor.connector.clone())
-            .collect::<Vec<_>>()
-    };
-    if common_order(current, updated) != common_order(updated, current) {
+    let left_common = current
+        .iter()
+        .filter(|m| updated.iter().any(|u| u.connector == m.connector))
+        .map(|m| m.connector.as_str());
+    let right_common = updated
+        .iter()
+        .filter(|m| current.iter().any(|c| c.connector == m.connector))
+        .map(|m| m.connector.as_str());
+    if !left_common.eq(right_common) {
         return true;
     }
 
-    current.iter().chain(updated).any(|monitor| {
-        let old = current
-            .iter()
-            .find(|candidate| candidate.connector == monitor.connector);
-        let new = updated
-            .iter()
-            .find(|candidate| candidate.connector == monitor.connector);
-        monitor_restart_fields(old) != monitor_restart_fields(new)
+    current.iter().any(|old| {
+        let new = updated.iter().find(|u| u.connector == old.connector);
+        monitor_restart_fields(Some(old)) != monitor_restart_fields(new)
+    }) || updated.iter().any(|new| {
+        !current.iter().any(|c| c.connector == new.connector)
+            && monitor_restart_fields(None) != monitor_restart_fields(Some(new))
     })
 }
 
@@ -712,7 +708,7 @@ fn monitor_restart_fields(monitor: Option<&MonitorConfig>) -> (bool, VrrPolicy) 
 /// Copy only the monitor fields supported at runtime. Existing entries retain
 /// restart-only state; a live-only entry can still be added for an active output.
 fn apply_live_monitor_fields(current: &mut Vec<MonitorConfig>, updated: &[MonitorConfig]) {
-    for monitor in current.iter_mut() {
+    current.retain_mut(|monitor| {
         if let Some(updated) = updated
             .iter()
             .find(|candidate| candidate.connector == monitor.connector)
@@ -722,14 +718,16 @@ fn apply_live_monitor_fields(current: &mut Vec<MonitorConfig>, updated: &[Monito
             monitor.position = updated.position;
             monitor.scale = updated.scale;
             monitor.transform = updated.transform;
+            true
         } else {
             monitor.resolution = None;
             monitor.refresh = None;
             monitor.position = None;
             monitor.scale = 1.0;
             monitor.transform = Transform::Normal;
+            monitor_restart_fields(Some(monitor)) != monitor_restart_fields(None)
         }
-    }
+    });
     for monitor in updated {
         if current
             .iter()
@@ -748,12 +746,6 @@ fn apply_live_monitor_fields(current: &mut Vec<MonitorConfig>, updated: &[Monito
             vrr: VrrPolicy::Automatic,
         });
     }
-    current.retain(|monitor| {
-        updated
-            .iter()
-            .any(|candidate| candidate.connector == monitor.connector)
-            || monitor_restart_fields(Some(monitor)) != monitor_restart_fields(None)
-    });
 }
 
 /// Merge `overlay` into `base`, key by key.
@@ -859,8 +851,7 @@ impl ConfigWatcher {
     /// them, and it means the merged document is the effective config - which
     /// is what a settings tool is handed over IPC.
     fn merge_sources(layers: &[PathBuf], sources: &[String]) -> io::Result<toml::Value> {
-        let mut document =
-            toml::from_str(FALLBACK_CONFIG).expect("the compiled default config is valid TOML");
+        let mut document = fallback_document().clone();
         for (index, (layer, source)) in layers.iter().zip(sources).enumerate() {
             let overlay = toml::from_str(source)
                 .map_err(|error: toml::de::Error| invalid_data(layer, error.to_string()))?;
@@ -962,14 +953,24 @@ impl ConfigWatcher {
 /// else's broken hand edit. Only runs on failure, so the extra merges are free
 /// in the normal case.
 fn blame(layers: &[PathBuf], sources: &[String], error: String) -> io::Error {
-    // The count of layers whose merge first fails; all of them did, so at most `len`.
-    let culprit = (1..=layers.len())
-        .find(|&count| {
-            ConfigWatcher::merge_sources(&layers[..count], &sources[..count])
-                .map_or(true, |document| parse_value(document).is_err())
-        })
-        .unwrap_or(layers.len());
-    invalid_data(&layers[culprit - 1], error)
+    if layers.len() <= 1 {
+        return invalid_data(&layers[0], error);
+    }
+    let mut document = fallback_document().clone();
+    for (index, (layer, source)) in layers.iter().zip(sources).enumerate() {
+        let Ok(overlay) = toml::from_str(source) else {
+            return invalid_data(layer, error);
+        };
+        if index == 0 {
+            merge(&mut document, overlay);
+        } else {
+            replace_sections(&mut document, overlay);
+        }
+        if parse_value(document.clone()).is_err() {
+            return invalid_data(layer, error);
+        }
+    }
+    invalid_data(&layers[layers.len() - 1], error)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1013,29 +1014,38 @@ impl Binding {
             }
 
             if parts.peek().is_none() {
-                trigger = Some(match part.to_ascii_lowercase().as_str() {
-                    "wheelscrollup" => BindingTrigger::Wheel(ScrollDirection::Up),
-                    "wheelscrolldown" => BindingTrigger::Wheel(ScrollDirection::Down),
-                    "mouseleft" => BindingTrigger::Button(BTN_LEFT),
-                    "mouseright" => BindingTrigger::Button(BTN_RIGHT),
-                    "mousemiddle" => BindingTrigger::Button(BTN_MIDDLE),
-                    _ => {
-                        let keysym = xkb::keysym_from_name(part, xkb::KEYSYM_CASE_INSENSITIVE);
-                        if keysym.raw() == keysyms::KEY_NoSymbol {
-                            return Err(format!("unknown key `{part}` in binding `{value}`"));
-                        }
-                        BindingTrigger::Key(keysym)
+                trigger = Some(if part.eq_ignore_ascii_case("wheelscrollup") {
+                    BindingTrigger::Wheel(ScrollDirection::Up)
+                } else if part.eq_ignore_ascii_case("wheelscrolldown") {
+                    BindingTrigger::Wheel(ScrollDirection::Down)
+                } else if part.eq_ignore_ascii_case("mouseleft") {
+                    BindingTrigger::Button(BTN_LEFT)
+                } else if part.eq_ignore_ascii_case("mouseright") {
+                    BindingTrigger::Button(BTN_RIGHT)
+                } else if part.eq_ignore_ascii_case("mousemiddle") {
+                    BindingTrigger::Button(BTN_MIDDLE)
+                } else {
+                    let keysym = xkb::keysym_from_name(part, xkb::KEYSYM_CASE_INSENSITIVE);
+                    if keysym.raw() == keysyms::KEY_NoSymbol {
+                        return Err(format!("unknown key `{part}` in binding `{value}`"));
                     }
+                    BindingTrigger::Key(keysym)
                 });
                 break;
             }
 
-            let modifier = match part.to_ascii_lowercase().as_str() {
-                "ctrl" | "control" => &mut ctrl,
-                "alt" => &mut alt,
-                "shift" => &mut shift,
-                "super" | "logo" => &mut logo,
-                _ => return Err(format!("unknown modifier `{part}` in binding `{value}`")),
+            let modifier = if part.eq_ignore_ascii_case("ctrl")
+                || part.eq_ignore_ascii_case("control")
+            {
+                &mut ctrl
+            } else if part.eq_ignore_ascii_case("alt") {
+                &mut alt
+            } else if part.eq_ignore_ascii_case("shift") {
+                &mut shift
+            } else if part.eq_ignore_ascii_case("super") || part.eq_ignore_ascii_case("logo") {
+                &mut logo
+            } else {
+                return Err(format!("unknown modifier `{part}` in binding `{value}`"));
             };
             if std::mem::replace(modifier, true) {
                 return Err(format!("duplicate modifier `{part}` in binding `{value}`"));
@@ -1326,68 +1336,64 @@ impl Default for RawBindings {
 /// does not mention it, for a settings UI to list. `workspace.*` covers the
 /// unnumbered `[bindings.workspace]` actions; the numbered ones are lists of
 /// nine and not single actions.
-pub fn default_bindings() -> Vec<(String, Vec<String>)> {
-    let workspace = RawWorkspaceBindings::default();
+pub fn default_bindings() -> Vec<(&'static str, &'static [&'static str])> {
     DEFAULT_BINDINGS
         .iter()
-        .map(|(name, _, keys)| {
-            let keys = keys.split_whitespace().map(str::to_owned).collect();
-            ((*name).to_owned(), keys)
-        })
+        .map(|&(name, _, keys)| (name, keys))
         .chain([
-            ("workspace.previous".to_owned(), workspace.previous),
-            ("workspace.next".to_owned(), workspace.next),
-            ("workspace.move_previous".to_owned(), workspace.move_previous),
-            ("workspace.move_next".to_owned(), workspace.move_next),
+            ("workspace.previous", [].as_slice()),
+            ("workspace.next", [].as_slice()),
+            ("workspace.move_previous", [].as_slice()),
+            ("workspace.move_next", [].as_slice()),
         ])
         .collect()
 }
 
 #[rustfmt::skip]
-const DEFAULT_BINDINGS: &[(&str, Action, &str)] = &[
-    ("focus_left",             Action::FocusLeft,            "Super+h Super+Left"),
-    ("focus_right",            Action::FocusRight,           "Super+l Super+Right"),
-    ("focus_up",               Action::FocusUp,              "Super+k Super+Up"),
-    ("focus_down",             Action::FocusDown,            "Super+j Super+Down"),
-    ("swap_left",              Action::SwapLeft,             "Super+Shift+h Super+Shift+Left"),
-    ("swap_right",             Action::SwapRight,            "Super+Shift+l Super+Shift+Right"),
-    ("swap_up",                Action::SwapUp,               "Super+Shift+k Super+Shift+Up"),
-    ("swap_down",              Action::SwapDown,             "Super+Shift+j Super+Shift+Down"),
-    ("consume_or_expel_left",  Action::ConsumeOrExpelLeft,   ""),
-    ("consume_or_expel_right", Action::ConsumeOrExpelRight,  ""),
-    ("tab_group_left",         Action::TabGroupLeft,          ""),
-    ("tab_group_right",        Action::TabGroupRight,         ""),
-    ("previous_tab",           Action::PreviousTab,           ""),
-    ("next_tab",               Action::NextTab,               ""),
-    ("tab_group_drag",         Action::TabGroupDrag,          ""),
-    ("cycle_column_width",     Action::CycleColumnWidth,     ""),
-    ("cycle_layout",           Action::CycleLayout,          ""),
-    ("switch_layout_scrolling", Action::SwitchLayout(LayoutMode::Scrolling), ""),
-    ("switch_layout_dwindle", Action::SwitchLayout(LayoutMode::Dwindle), ""),
-    ("switch_layout_master_stack", Action::SwitchLayout(LayoutMode::MasterStack), ""),
-    ("switch_layout_monocle", Action::SwitchLayout(LayoutMode::Monocle), ""),
-    ("decrease_column_width",  Action::DecreaseColumnWidth,  ""),
-    ("increase_column_width",  Action::IncreaseColumnWidth,  ""),
-    ("decrease_row_height",    Action::DecreaseRowHeight,    ""),
-    ("increase_row_height",    Action::IncreaseRowHeight,    ""),
-    ("decrease_master_count",  Action::DecreaseMasterCount,  ""),
-    ("increase_master_count",  Action::IncreaseMasterCount,  ""),
-    ("toggle_floating",        Action::ToggleFloating,       ""),
-    ("minimize_window",        Action::MinimizeWindow,       ""),
-    ("restore_minimized",      Action::RestoreMinimized,     ""),
-    ("close_window",           Action::CloseWindow,          "Super+q Super+BackSpace"),
-    ("toggle_fullscreen",      Action::ToggleFullscreen,     ""),
-    ("toggle_overview",        Action::ToggleOverview,       ""),
-    ("toggle_scratchpad_overview", Action::ToggleScratchpadOverview, ""),
-    ("focus_monitor_left",     Action::FocusMonitorLeft,     ""),
-    ("focus_monitor_right",    Action::FocusMonitorRight,    ""),
-    ("focus_monitor_up",       Action::FocusMonitorUp,       ""),
-    ("focus_monitor_down",     Action::FocusMonitorDown,     ""),
-    ("move_to_monitor_left",   Action::MoveToMonitorLeft,    ""),
-    ("move_to_monitor_right",  Action::MoveToMonitorRight,   ""),
-    ("move_to_monitor_up",     Action::MoveToMonitorUp,      ""),
-    ("move_to_monitor_down",   Action::MoveToMonitorDown,    ""),
-    ("quit",                   Action::Quit,                 "Super+Shift+Escape"),
+const DEFAULT_BINDINGS: &[(&str, Action, &[&str])] = &[
+    ("focus_left",                 Action::FocusLeft,                         &["Super+h", "Super+Left"]),
+    ("focus_right",                Action::FocusRight,                        &["Super+l", "Super+Right"]),
+    ("focus_up",                   Action::FocusUp,                           &["Super+k", "Super+Up"]),
+    ("focus_down",                 Action::FocusDown,                         &["Super+j", "Super+Down"]),
+    ("swap_left",                  Action::SwapLeft,                          &["Super+Shift+h", "Super+Shift+Left"]),
+    ("swap_right",                 Action::SwapRight,                         &["Super+Shift+l", "Super+Shift+Right"]),
+    ("swap_up",                    Action::SwapUp,                            &["Super+Shift+k", "Super+Shift+Up"]),
+    ("swap_down",                  Action::SwapDown,                          &["Super+Shift+j", "Super+Shift+Down"]),
+    ("consume_or_expel_left",      Action::ConsumeOrExpelLeft,                &[]),
+    ("consume_or_expel_right",     Action::ConsumeOrExpelRight,               &[]),
+    ("tab_group_left",             Action::TabGroupLeft,                      &[]),
+    ("tab_group_right",            Action::TabGroupRight,                     &[]),
+    ("previous_tab",               Action::PreviousTab,                       &[]),
+    ("next_tab",                   Action::NextTab,                           &[]),
+    ("tab_group_drag",             Action::TabGroupDrag,                      &[]),
+    ("cycle_column_width",         Action::CycleColumnWidth,                  &[]),
+    ("cycle_layout",               Action::CycleLayout,                       &[]),
+    ("switch_layout_scrolling",    Action::SwitchLayout(LayoutMode::Scrolling), &[]),
+    ("switch_layout_dwindle",      Action::SwitchLayout(LayoutMode::Dwindle), &[]),
+    ("switch_layout_master_stack", Action::SwitchLayout(LayoutMode::MasterStack), &[]),
+    ("switch_layout_monocle",      Action::SwitchLayout(LayoutMode::Monocle), &[]),
+    ("decrease_column_width",      Action::DecreaseColumnWidth,               &[]),
+    ("increase_column_width",      Action::IncreaseColumnWidth,               &[]),
+    ("decrease_row_height",        Action::DecreaseRowHeight,                 &[]),
+    ("increase_row_height",        Action::IncreaseRowHeight,                 &[]),
+    ("decrease_master_count",      Action::DecreaseMasterCount,               &[]),
+    ("increase_master_count",      Action::IncreaseMasterCount,               &[]),
+    ("toggle_floating",            Action::ToggleFloating,                    &[]),
+    ("minimize_window",            Action::MinimizeWindow,                    &[]),
+    ("restore_minimized",          Action::RestoreMinimized,                  &[]),
+    ("close_window",               Action::CloseWindow,                       &["Super+q", "Super+BackSpace"]),
+    ("toggle_fullscreen",          Action::ToggleFullscreen,                  &[]),
+    ("toggle_overview",            Action::ToggleOverview,                    &[]),
+    ("toggle_scratchpad_overview", Action::ToggleScratchpadOverview,          &[]),
+    ("focus_monitor_left",         Action::FocusMonitorLeft,                  &[]),
+    ("focus_monitor_right",        Action::FocusMonitorRight,                 &[]),
+    ("focus_monitor_up",           Action::FocusMonitorUp,                    &[]),
+    ("focus_monitor_down",         Action::FocusMonitorDown,                  &[]),
+    ("move_to_monitor_left",       Action::MoveToMonitorLeft,                 &[]),
+    ("move_to_monitor_right",      Action::MoveToMonitorRight,                &[]),
+    ("move_to_monitor_up",         Action::MoveToMonitorUp,                   &[]),
+    ("move_to_monitor_down",       Action::MoveToMonitorDown,                 &[]),
+    ("quit",                       Action::Quit,                              &["Super+Shift+Escape"]),
 ];
 
 #[derive(Deserialize)]
@@ -1509,18 +1515,23 @@ pub fn load() -> io::Result<(Config, ConfigWatcher, Option<String>)> {
             tracing::error!(%error, "starting with the default configuration");
             // What Paw2 is running, so a settings tool has something to show beside the
             // error rather than an empty document.
-            watcher.document =
-                toml::from_str(FALLBACK_CONFIG).expect("the compiled default config is valid TOML");
+            watcher.document = fallback_document().clone();
             Ok((defaults(), watcher, Some(error)))
         }
     }
 }
 
+fn fallback_document() -> &'static toml::Value {
+    static FALLBACK: OnceLock<toml::Value> = OnceLock::new();
+    FALLBACK.get_or_init(|| {
+        toml::from_str(FALLBACK_CONFIG).expect("the compiled default config is valid TOML")
+    })
+}
+
 /// The compiled defaults, as a `Config`. Also the base layer of every merge,
 /// so `parse(FALLBACK_CONFIG)` is already covered by the tests.
 pub(crate) fn defaults() -> Config {
-    parse_value(toml::from_str(FALLBACK_CONFIG).expect("the compiled default config is valid TOML"))
-        .expect("the compiled default config is valid")
+    parse_value(fallback_document().clone()).expect("the compiled default config is valid")
 }
 
 fn config_path() -> io::Result<PathBuf> {
@@ -1958,51 +1969,34 @@ fn parse_value(document: toml::Value) -> Result<Config, String> {
                 }
             }
             None => {
-                for value in defaults.split_whitespace() {
+                for value in *defaults {
                     add_binding(&mut bindings, value, *action)?;
                 }
             }
         }
     }
 
-    let mut configured = vec![
-        (workspace.previous, Action::PreviousWorkspace),
-        (workspace.next, Action::NextWorkspace),
-        (workspace.move_previous, Action::MoveToPreviousWorkspace),
-        (workspace.move_next, Action::MoveToNextWorkspace),
-    ];
-    configured.extend(
-        workspace
-            .switch
-            .into_iter()
-            .enumerate()
-            .map(|(index, values)| (values, Action::SwitchWorkspace(index))),
-    );
-    configured.extend(
-        workspace
-            .r#move
-            .into_iter()
-            .enumerate()
-            .map(|(index, values)| (values, Action::MoveToWorkspace(index))),
-    );
-    configured.extend(
-        numbered_scratchpads
-            .toggle
-            .into_iter()
-            .enumerate()
-            .map(|(index, values)| (values, Action::ToggleNumberedScratchpad(index))),
-    );
-    configured.extend(
-        numbered_scratchpads
-            .assign
-            .into_iter()
-            .enumerate()
-            .map(|(index, values)| (values, Action::AssignNumberedScratchpad(index))),
-    );
-    for (values, action) in configured {
+    let mut bind_list = |values: &[String], action: Action| -> Result<(), String> {
         for value in values {
-            add_binding(&mut bindings, &value, action)?;
+            add_binding(&mut bindings, value, action)?;
         }
+        Ok(())
+    };
+    bind_list(&workspace.previous, Action::PreviousWorkspace)?;
+    bind_list(&workspace.next, Action::NextWorkspace)?;
+    bind_list(&workspace.move_previous, Action::MoveToPreviousWorkspace)?;
+    bind_list(&workspace.move_next, Action::MoveToNextWorkspace)?;
+    for (index, values) in workspace.switch.iter().enumerate() {
+        bind_list(values, Action::SwitchWorkspace(index))?;
+    }
+    for (index, values) in workspace.r#move.iter().enumerate() {
+        bind_list(values, Action::MoveToWorkspace(index))?;
+    }
+    for (index, values) in numbered_scratchpads.toggle.iter().enumerate() {
+        bind_list(values, Action::ToggleNumberedScratchpad(index))?;
+    }
+    for (index, values) in numbered_scratchpads.assign.iter().enumerate() {
+        bind_list(values, Action::AssignNumberedScratchpad(index))?;
     }
     let mut binding_commands = Vec::new();
     for (value, command) in command_bindings {
@@ -2132,16 +2126,24 @@ fn premultiply(color: [f32; 4], alpha: f32) -> [f32; 4] {
 }
 
 fn parse_transform(value: &str) -> Result<Transform, String> {
-    match value.to_ascii_lowercase().as_str() {
-        "normal" => Ok(Transform::Normal),
-        "90" => Ok(Transform::_90),
-        "180" => Ok(Transform::_180),
-        "270" => Ok(Transform::_270),
-        "flipped" => Ok(Transform::Flipped),
-        "flipped-90" => Ok(Transform::Flipped90),
-        "flipped-180" => Ok(Transform::Flipped180),
-        "flipped-270" => Ok(Transform::Flipped270),
-        _ => Err(format!("unknown monitor transform `{value}`")),
+    if value.eq_ignore_ascii_case("normal") {
+        Ok(Transform::Normal)
+    } else if value == "90" {
+        Ok(Transform::_90)
+    } else if value == "180" {
+        Ok(Transform::_180)
+    } else if value == "270" {
+        Ok(Transform::_270)
+    } else if value.eq_ignore_ascii_case("flipped") {
+        Ok(Transform::Flipped)
+    } else if value.eq_ignore_ascii_case("flipped-90") {
+        Ok(Transform::Flipped90)
+    } else if value.eq_ignore_ascii_case("flipped-180") {
+        Ok(Transform::Flipped180)
+    } else if value.eq_ignore_ascii_case("flipped-270") {
+        Ok(Transform::Flipped270)
+    } else {
+        Err(format!("unknown monitor transform `{value}`"))
     }
 }
 
@@ -2928,10 +2930,10 @@ swap_right = ["Super+Shift+l"]
             };
             assert!(parse(&source).is_ok(), "{name} is not a binding key");
         }
-        let close = defaults.iter().find(|(name, _)| name == "close_window");
+        let close = defaults.iter().find(|(name, _)| *name == "close_window");
         assert_eq!(
-            close.map(|(_, keys)| keys.as_slice()),
-            Some(["Super+q".to_owned(), "Super+BackSpace".to_owned()].as_slice())
+            close.map(|(_, keys)| *keys),
+            Some(["Super+q", "Super+BackSpace"].as_slice())
         );
     }
 

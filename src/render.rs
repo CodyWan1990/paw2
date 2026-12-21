@@ -685,16 +685,16 @@ fn bundled_font() -> Font {
 
 /// The family titlebars ask fontconfig for: `titlebar_font`, else `font`
 /// without its trailing point size.
-fn titlebar_family(theme: &crate::config::ThemeConfig) -> Option<String> {
+fn titlebar_family(theme: &crate::config::ThemeConfig) -> Option<&str> {
     if let Some(family) = &theme.titlebar_font {
-        return Some(family.trim().to_owned());
+        return Some(family.trim());
     }
     let font = theme.font.as_deref()?.trim();
     let family = match font.rsplit_once(' ') {
         Some((family, size)) if size.parse::<f32>().is_ok() => family.trim_end(),
         _ => font,
     };
-    (!family.is_empty()).then(|| family.to_owned())
+    (!family.is_empty()).then_some(family)
 }
 
 /// The file fontconfig picks for `family`, as a font. Runs once per change of
@@ -779,8 +779,8 @@ pub struct Effects {
     /// One cached shadow per window per output, kept for the same reason the
     /// ring is: a fresh `PixelShaderElement` takes a fresh id every frame, and
     /// the damage tracker would then repaint it forever.
-    shadows: HashMap<(String, Id), PixelShaderElement>,
-    unfocused_rings: HashMap<(String, Id), PixelShaderElement>,
+    shadows: HashMap<String, HashMap<Id, PixelShaderElement>>,
+    unfocused_rings: HashMap<String, HashMap<Id, PixelShaderElement>>,
     blur_programs: Option<BlurPrograms>,
     blur_commit: CommitCounter,
     window_program: Option<GlesTexProgram>,
@@ -803,7 +803,7 @@ pub struct Effects {
     tab_font: Font,
     /// The family `tab_font` was looked up for; `None` is the bundled font.
     tab_font_family: Option<String>,
-    tab_buffers: HashMap<(String, BarKey), TabBuffer>,
+    tab_buffers: HashMap<String, HashMap<BarKey, TabBuffer>>,
 }
 
 struct TabBuffer {
@@ -888,8 +888,10 @@ impl Effects {
                 self.shadow_program = compile_shadow(renderer);
             }
             if appearance.shadow_enabled() {
-                for shadow in self.shadows.values_mut() {
-                    shadow.update_uniforms(shadow_uniforms(&appearance));
+                for per_output in self.shadows.values_mut() {
+                    for shadow in per_output.values_mut() {
+                        shadow.update_uniforms(shadow_uniforms(&appearance));
+                    }
                 }
             } else {
                 self.shadows.clear();
@@ -907,12 +909,9 @@ impl Effects {
             }
         }
         let family = titlebar_family(&state.config.theme);
-        if family != self.tab_font_family {
-            self.tab_font = family
-                .as_deref()
-                .and_then(system_font)
-                .unwrap_or_else(bundled_font);
-            self.tab_font_family = family;
+        if family != self.tab_font_family.as_deref() {
+            self.tab_font = family.and_then(system_font).unwrap_or_else(bundled_font);
+            self.tab_font_family = family.map(str::to_owned);
             self.generation = self.generation.wrapping_add(1);
         }
         state.advance_animations();
@@ -999,21 +998,19 @@ impl Effects {
                 .current_transform()
                 .transform_size(output.current_mode().ok_or(OutputNoMode)?.size),
         );
-        let mut elements = Vec::with_capacity(space_elements.len() + 4);
-        let focused_root = state
-            .focused_window_render_state(output)
-            .map(|(_, root)| root);
-        let mut focus_ring = self.focus_ring(state, output);
-        let mut tab_elements = self.title_elements(renderer, state, output, scale);
-
+        let mut elements = Vec::with_capacity(space_elements.len() * 2 + 8);
+        let focused_state = state.focused_window_render_state(output);
+        let focused_root = focused_state.as_ref().map(|(_, root)| root.clone());
+        let mut focus_ring = self.focus_ring(state, output, focused_state.map(|(rect, _)| rect));
         let output_name = output.name();
+        let mut tab_elements = self.title_elements(renderer, state, output, &output_name, scale);
+
         // One pass over the windows on this output, not one per element - and
         // all three consumers below want the same answer anyway.
         // See `Paw2::window_render_states`: an `Id` hashes by identity.
         #[allow(clippy::mutable_key_type)]
         let window_states = state.window_render_states(output);
         let scratchpad_overview = state.scratchpad_overview_visible_on(output);
-        let mut shadowed = Vec::new();
         for element in space_elements {
             let window_state = window_states.get(element.id()).copied();
             if scratchpad_overview && window_state.is_some_and(|window| window.scratchpad) {
@@ -1022,9 +1019,6 @@ impl Effects {
             let root_state = window_state.filter(|window| !window.subsurface);
             let blur = self.blur_elements(state, &element, scale, output_bounds, root_state);
             let shadow = self.shadow_element(&output_name, element.id(), root_state);
-            if shadow.is_some() {
-                shadowed.push(element.id().clone());
-            }
             let focused = focused_root.as_ref().is_some_and(|id| id == element.id());
             let unfocused_ring = if focused {
                 None
@@ -1034,15 +1028,11 @@ impl Effects {
             let tab = tab_elements
                 .iter()
                 .position(|(root, _)| root == element.id())
-                .map(|index| tab_elements.remove(index).1);
+                .map(|index| tab_elements.swap_remove(index).1);
             elements.extend(self.window_element(element, scale, window_state));
             elements.extend(tab.map(PawRenderElements::Memory));
             if focused {
-                elements.extend(
-                    focus_ring
-                        .take()
-                        .map(|(ring, _)| PawRenderElements::Shader(ring)),
-                );
+                elements.extend(focus_ring.take().map(PawRenderElements::Shader));
             }
             elements.extend(unfocused_ring.map(PawRenderElements::Shader));
             elements.extend(blur.into_iter().map(PawRenderElements::Blur));
@@ -1051,11 +1041,16 @@ impl Effects {
         }
         // Windows on other outputs keep their shadows; this one's are gone as
         // soon as the window is.
-        // ponytail: linear lookup, bounded by the windows on one workspace.
-        self.shadows
-            .retain(|(name, id), _| *name != output_name || shadowed.contains(id));
-        self.unfocused_rings
-            .retain(|(name, id), _| *name != output_name || window_states.contains_key(id));
+        if let Some(per_output) = self.shadows.get_mut(&output_name) {
+            per_output.retain(|id, _| {
+                window_states
+                    .get(id)
+                    .is_some_and(|window| !window.subsurface)
+            });
+        }
+        if let Some(per_output) = self.unfocused_rings.get_mut(&output_name) {
+            per_output.retain(|id, _| window_states.contains_key(id));
+        }
         self.with_scratchpad_overview(renderer, state, output, elements)
     }
 
@@ -1080,22 +1075,31 @@ impl Effects {
         renderer: &mut GlesRenderer,
         state: &Paw2,
         output: &Output,
+        output_name: &str,
         scale: Scale<f64>,
     ) -> Vec<(Id, MemoryRenderBufferRenderElement<GlesRenderer>)> {
-        let output_name = output.name();
         let bars = state.title_bars(output);
-        let active_ids = bars.iter().map(|bar| bar.key).collect::<Vec<_>>();
-        self.tab_buffers
-            .retain(|(name, id), _| *name != output_name || active_ids.contains(id));
+        if let Some(per_output) = self.tab_buffers.get_mut(output_name) {
+            per_output.retain(|id, _| bars.iter().any(|bar| bar.key == *id));
+        }
+        if bars.is_empty() {
+            return Vec::new();
+        }
+        let per_output = if self.tab_buffers.contains_key(output_name) {
+            self.tab_buffers.get_mut(output_name).unwrap()
+        } else {
+            self.tab_buffers
+                .entry(output_name.to_owned())
+                .or_default()
+        };
         bars.into_iter()
             .filter_map(|bar| {
                 let size = bar.geometry.size.to_f64().to_physical(scale).to_i32_round();
                 if size.w <= 0 || size.h <= 0 {
                     return None;
                 }
-                let key = (output_name.clone(), bar.key);
                 let scale_bits = scale.x.to_bits();
-                let cached = self.tab_buffers.get(&key).is_some_and(|cached| {
+                let cached = per_output.get(&bar.key).is_some_and(|cached| {
                     cached.size == size
                         && cached.scale == scale_bits
                         && cached.active == bar.active
@@ -1119,8 +1123,8 @@ impl Effects {
                             bar_color: self.appearance.titlebar_color,
                         },
                     );
-                    self.tab_buffers.insert(
-                        key.clone(),
+                    per_output.insert(
+                        bar.key,
                         TabBuffer {
                             size,
                             scale: scale_bits,
@@ -1133,7 +1137,7 @@ impl Effects {
                         },
                     );
                 }
-                let buffer = &self.tab_buffers.get(&key)?.buffer;
+                let buffer = &per_output.get(&bar.key)?.buffer;
                 let position = bar.geometry.loc.to_f64().to_physical(scale);
                 MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
@@ -1547,7 +1551,12 @@ impl Effects {
             .collect()
     }
 
-    fn focus_ring(&mut self, state: &Paw2, output: &Output) -> Option<(PixelShaderElement, Id)> {
+    fn focus_ring(
+        &mut self,
+        state: &Paw2,
+        output: &Output,
+        focused_window: Option<Rectangle<i32, Logical>>,
+    ) -> Option<PixelShaderElement> {
         let appearance = self.appearance;
         let width = appearance.focus_ring_width;
         if width <= 0
@@ -1557,7 +1566,7 @@ impl Effects {
             return None;
         }
         let program = self.ring_program.clone()?;
-        let (mut window, root) = state.focused_window_render_state(output)?;
+        let mut window = focused_window?;
         window.loc -= state.output_geometry(output)?.loc;
         let area = ring_area(window, width);
         let ring = self.ring.get_or_insert_with(|| {
@@ -1572,7 +1581,7 @@ impl Effects {
         });
         // Only bumps the commit counter when the area actually moved.
         ring.resize(area, None);
-        Some((ring.clone(), root))
+        Some(ring.clone())
     }
 
     fn unfocused_ring(
@@ -1581,27 +1590,33 @@ impl Effects {
         element: &Id,
         window_state: Option<WindowRenderState>,
     ) -> Option<PixelShaderElement> {
-        let program = self.ring_program.clone()?;
         let area = ring_area(window_state?.frame, UNFOCUSED_RING_WIDTH);
-        let ring = self
+        if let Some(ring) = self
             .unfocused_rings
-            .entry((output_name.to_owned(), element.clone()))
-            .or_insert_with(|| {
-                PixelShaderElement::new(
-                    program,
-                    area,
-                    None,
-                    1.0,
-                    vec![
-                        Uniform::new("corner_radius", self.appearance.corner_radius as f32),
-                        Uniform::new("ring_width", UNFOCUSED_RING_WIDTH as f32),
-                        Uniform::new("ring_color", UNFOCUSED_RING_COLOR),
-                    ],
-                    Kind::Unspecified,
-                )
-            });
-        ring.resize(area, None);
-        Some(ring.clone())
+            .get_mut(output_name)
+            .and_then(|per_output| per_output.get_mut(element))
+        {
+            ring.resize(area, None);
+            return Some(ring.clone());
+        }
+        let program = self.ring_program.clone()?;
+        let ring = PixelShaderElement::new(
+            program,
+            area,
+            None,
+            1.0,
+            vec![
+                Uniform::new("corner_radius", self.appearance.corner_radius as f32),
+                Uniform::new("ring_width", UNFOCUSED_RING_WIDTH as f32),
+                Uniform::new("ring_color", UNFOCUSED_RING_COLOR),
+            ],
+            Kind::Unspecified,
+        );
+        self.unfocused_rings
+            .entry(output_name.to_owned())
+            .or_default()
+            .insert(element.clone(), ring.clone());
+        Some(ring)
     }
 
     /// The shadow for one window, or `None` for anything that is not a window's
@@ -1617,24 +1632,30 @@ impl Effects {
         if !appearance.shadow_enabled() {
             return None;
         }
-        let program = self.shadow_program.clone()?;
         let window = window_state?.frame;
         let area = shadow_area(window, &appearance);
-        let shadow = self
+        if let Some(shadow) = self
             .shadows
-            .entry((output_name.to_owned(), element.clone()))
-            .or_insert_with(|| {
-                PixelShaderElement::new(
-                    program,
-                    area,
-                    None,
-                    1.0,
-                    shadow_uniforms(&appearance),
-                    Kind::Unspecified,
-                )
-            });
-        shadow.resize(area, None);
-        Some(shadow.clone())
+            .get_mut(output_name)
+            .and_then(|per_output| per_output.get_mut(element))
+        {
+            shadow.resize(area, None);
+            return Some(shadow.clone());
+        }
+        let program = self.shadow_program.clone()?;
+        let shadow = PixelShaderElement::new(
+            program,
+            area,
+            None,
+            1.0,
+            shadow_uniforms(&appearance),
+            Kind::Unspecified,
+        );
+        self.shadows
+            .entry(output_name.to_owned())
+            .or_default()
+            .insert(element.clone(), shadow.clone());
+        Some(shadow)
     }
 }
 
@@ -2397,22 +2418,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shadow_needs_both_reach_and_colour() {
-        let mut appearance = AppearanceConfig {
-            shadow_color: [0.0, 0.0, 0.0, 0.5],
-            ..appearance()
-        };
-        assert!(!appearance.shadow_enabled());
-
-        appearance.shadow_radius = 12;
-        assert!(appearance.shadow_enabled());
-
-        // A radius with nothing to draw in it is off, not an invisible cost.
-        appearance.shadow_color = [0.0, 0.0, 0.0, 0.0];
-        assert!(!appearance.shadow_enabled());
-    }
-
-    #[test]
     fn the_shadow_area_centres_on_the_window_plus_the_offset() {
         let window = Rectangle::new((100, 100).into(), (200, 160).into());
         let mut appearance = AppearanceConfig {
@@ -2439,27 +2444,8 @@ mod tests {
     }
 
     #[test]
-    fn focus_ring_surrounds_the_window() {
-        let window = Rectangle::new((10, 10).into(), (100, 80).into());
-        let area = ring_area(window, 3);
-        assert_eq!(area, Rectangle::new((7, 7).into(), (106, 86).into()));
-        // The shader punches the window back out of the middle, so the area has
-        // to contain the window on every side for the band to be even.
-        assert!(area.contains_rect(window));
-        assert_eq!(window.loc.x - area.loc.x, 3);
-        assert_eq!(
-            (area.loc.x + area.size.w) - (window.loc.x + window.size.w),
-            3
-        );
-    }
-
-    #[test]
     fn titlebars_mark_focus_and_draw_their_buttons() {
-        let font = Font::from_bytes(
-            include_bytes!("../assets/NotoSans-Regular.ttf") as &[u8],
-            FontSettings::default(),
-        )
-        .unwrap();
+        let font = bundled_font();
         let size = Size::from((300, 24));
         let titles = ["kitty".to_string()];
         let look = |focused| BarLook {

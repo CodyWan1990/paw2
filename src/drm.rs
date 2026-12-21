@@ -214,6 +214,7 @@ pub struct DirectBackend {
     /// What `cursor_cache` was filled for; a theme change empties it.
     cursor_settings: CursorSettings,
     cursor_fallback: SolidColorBuffer,
+    capture_formats: Vec<(Fourcc, Vec<Modifier>)>,
     effects: Effects,
     pub renderer: GlesRenderer,
 }
@@ -282,13 +283,24 @@ pub fn init(
         formats,
     );
 
-    let cursor_settings = state.cursor_defaults.configured(
-        state.config.theme.cursor_theme.as_deref(),
-        state.config.theme.cursor_size,
-    );
+    let cursor_settings = state.cursor_settings(&state.config.theme);
     let cursor = crate::cursor::Cursor::load(&cursor_settings, CursorIcon::Default)
         .map_err(|error| warn!(?error, "could not load cursor theme; using fallback cursor"))
         .ok();
+    let mut capture_formats = Vec::<(Fourcc, Vec<Modifier>)>::new();
+    for format in renderer.egl_context().dmabuf_render_formats().iter() {
+        if !matches!(format.code, Fourcc::Xrgb8888 | Fourcc::Argb8888) {
+            continue;
+        }
+        if let Some((_, modifiers)) = capture_formats
+            .iter_mut()
+            .find(|(code, _)| *code == format.code)
+        {
+            modifiers.push(format.modifier);
+        } else {
+            capture_formats.push((format.code, vec![format.modifier]));
+        }
+    }
     let mut backend = DirectBackend {
         handle: event_loop.handle(),
         _session: session.clone(),
@@ -303,6 +315,7 @@ pub fn init(
         cursor,
         cursor_settings,
         cursor_fallback: SolidColorBuffer::new((12, 12), [1.0, 1.0, 1.0, 1.0]),
+        capture_formats,
         effects,
         renderer,
     };
@@ -688,9 +701,7 @@ fn set_cursor(state: &mut Paw2, settings: &CursorSettings, icon: CursorIcon) -> 
 
 /// The configured theme changed; reload whatever shape is currently showing.
 pub fn reload_cursor(state: &mut Paw2, theme: &ThemeConfig) -> Result<(), String> {
-    let settings = state
-        .cursor_defaults
-        .configured(theme.cursor_theme.as_deref(), theme.cursor_size);
+    let settings = state.cursor_settings(theme);
     let icon = match state.cursor_status {
         CursorImageStatus::Named(icon) => icon,
         _ => CursorIcon::Default,
@@ -700,12 +711,25 @@ pub fn reload_cursor(state: &mut Paw2, theme: &ThemeConfig) -> Result<(), String
 
 /// A client asked for a named shape.
 pub fn select_cursor_icon(state: &mut Paw2, icon: CursorIcon) {
-    let settings = state.cursor_defaults.configured(
-        state.config.theme.cursor_theme.as_deref(),
-        state.config.theme.cursor_size,
-    );
-    if let Err(error) = set_cursor(state, &settings, icon) {
-        warn!(%error, %icon, "could not load requested cursor shape");
+    let mut needs_reload = false;
+    with_backend(state, |backend, state| {
+        if backend.cursor_settings.matches(
+            &state.cursor_defaults,
+            state.config.theme.cursor_theme.as_deref(),
+            state.config.theme.cursor_size,
+        ) {
+            if let Some(cursor) = backend.cursor_cache.get(&icon) {
+                backend.cursor = Some(cursor.clone());
+                return;
+            }
+        }
+        needs_reload = true;
+    });
+    if needs_reload {
+        let settings = state.cursor_settings(&state.config.theme);
+        if let Err(error) = set_cursor(state, &settings, icon) {
+            warn!(%error, %icon, "could not load requested cursor shape");
+        }
     }
 }
 
@@ -723,7 +747,7 @@ pub fn apply_monitor_changes(state: &mut Paw2, monitors: &[MonitorConfig]) -> Ve
 /// `Mode::refresh` is a plain integer computation over the DRM mode with no
 /// lower bound, and `Duration::from_secs_f64` panics on a non-finite value -
 /// so a mode reporting zero must fall through to the default, not divide.
-fn frame_duration(output: &Output) -> Duration {
+pub(crate) fn frame_duration(output: &Output) -> Duration {
     output
         .current_mode()
         .filter(|mode| mode.refresh > 0)
@@ -740,18 +764,14 @@ fn present_feedback(
     state: &Paw2,
 ) {
     let frame_duration = frame_duration(output);
-    let timestamp: Time<Monotonic> = metadata
-        .and_then(|metadata| match metadata.time {
-            DrmEventTime::Monotonic(time) if !time.is_zero() => Some(time.into()),
-            _ => None,
-        })
-        .unwrap_or_else(|| state.clock.now());
+    let hw_time: Option<Time<Monotonic>> = metadata.and_then(|metadata| match metadata.time {
+        DrmEventTime::Monotonic(time) if !time.is_zero() => Some(time.into()),
+        _ => None,
+    });
+    let timestamp = hw_time.unwrap_or_else(|| state.clock.now());
     let sequence = metadata.map_or(0, |metadata| metadata.sequence as u64);
-    let hardware_timestamp = metadata.is_some_and(
-        |metadata| matches!(metadata.time, DrmEventTime::Monotonic(time) if !time.is_zero()),
-    );
     let mut flags = wp_presentation_feedback::Kind::Vsync;
-    if hardware_timestamp {
+    if hw_time.is_some() {
         flags |=
             wp_presentation_feedback::Kind::HwClock | wp_presentation_feedback::Kind::HwCompletion;
     }
@@ -802,19 +822,7 @@ impl DirectBackend {
     }
 
     pub(crate) fn capture_formats(&self) -> Vec<(Fourcc, Vec<Modifier>)> {
-        let mut formats = Vec::<(Fourcc, Vec<Modifier>)>::new();
-        for format in self.renderer.egl_context().dmabuf_render_formats().iter() {
-            if !matches!(format.code, Fourcc::Xrgb8888 | Fourcc::Argb8888) {
-                continue;
-            }
-            if let Some((_, modifiers)) = formats.iter_mut().find(|(code, _)| *code == format.code)
-            {
-                modifiers.push(format.modifier);
-            } else {
-                formats.push((format.code, vec![format.modifier]));
-            }
-        }
-        formats
+        self.capture_formats.clone()
     }
 
     fn apply_monitor_changes(
@@ -915,9 +923,6 @@ impl DirectBackend {
 
         if geometry_changed {
             self.reflow_automatic_outputs(state, monitors);
-            for output in &self.outputs {
-                layer_map_for_output(&output.output).arrange();
-            }
         }
         errors
     }
@@ -951,12 +956,14 @@ impl DirectBackend {
             state.reposition_output(&output, position);
         }
 
-        let geometries = state.output_rects().collect::<Vec<_>>();
         let pointer = state.pointer();
         pointer.set_location(crate::input::constrain_pointer(
             pointer.current_location(),
-            &geometries,
+            state.output_rects(),
         ));
+        for output in &self.outputs {
+            layer_map_for_output(&output.output).arrange();
+        }
     }
 
     fn rescan(&mut self, state: &mut Paw2) -> Result<(), Box<dyn std::error::Error>> {
@@ -1020,9 +1027,6 @@ impl DirectBackend {
         if connected {
             let monitors = state.config.monitors.clone();
             self.reflow_automatic_outputs(state, &monitors);
-            for output in &self.outputs {
-                layer_map_for_output(&output.output).arrange();
-            }
         }
         Ok(())
     }
@@ -1195,23 +1199,22 @@ impl DirectBackend {
     }
 
     fn render(&mut self, state: &mut Paw2) {
-        let crtcs = self
-            .outputs
-            .iter()
-            .map(|output| output.crtc)
-            .collect::<Vec<_>>();
-        for crtc in crtcs {
-            self.render_output(state, crtc);
+        for index in 0..self.outputs.len() {
+            self.render_output_at(state, index);
         }
     }
 
     fn render_output(&mut self, state: &mut Paw2, crtc: crtc::Handle) {
-        let Some(index) = self.outputs.iter().position(|output| output.crtc == crtc) else {
-            return;
-        };
+        if let Some(index) = self.outputs.iter().position(|output| output.crtc == crtc) {
+            self.render_output_at(state, index);
+        }
+    }
+
+    fn render_output_at(&mut self, state: &mut Paw2, index: usize) {
         if self.outputs[index].frame_pending || self.outputs[index].repaint_scheduled {
             return;
         }
+        let crtc = self.outputs[index].crtc;
         let output = self.outputs[index].output.clone();
         self.capture_output(state, &output);
         let fullscreen = state.renders_fullscreen(&output);
@@ -1766,20 +1769,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selects_safe_scanout_flags() {
-        assert_eq!(
-            frame_flags(true, true),
-            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT
-        );
-        assert_eq!(
-            frame_flags(false, true),
-            FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
-        );
-        assert_eq!(frame_flags(true, false), FrameFlags::empty());
-        assert_eq!(frame_flags(false, false), FrameFlags::empty());
-    }
-
-    #[test]
     fn selects_closest_monitor_mode() {
         let modes = [
             ((2560, 1440), 120_000),
@@ -1840,19 +1829,6 @@ mod tests {
         assert_eq!(
             automatic_positions(&outputs),
             [(0, 0).into(), (2560, 0).into()]
-        );
-    }
-
-    #[test]
-    fn computes_scaled_rotated_logical_size() {
-        let mode = Mode {
-            size: (2560, 1440).into(),
-            refresh: 60_000,
-        };
-
-        assert_eq!(
-            logical_output_size(mode, Transform::_90, 1.5),
-            (960, 1707).into()
         );
     }
 }

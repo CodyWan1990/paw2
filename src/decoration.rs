@@ -46,18 +46,20 @@ fn kde_server_side(surface: &WlSurface) -> bool {
 }
 
 impl Paw2 {
-    /// Tell `toplevel` Paw2 decorates it. Returns whether that changed.
-    fn configure_decoration(&self, toplevel: &ToplevelSurface) -> bool {
+    /// Tell `toplevel` Paw2 decorates it, relayouting if that changed.
+    fn configure_decoration(&mut self, toplevel: &ToplevelSurface) {
         let changed = toplevel.with_pending_state(|state| {
             let changed = state.decoration_mode != Some(Mode::ServerSide);
             state.decoration_mode = Some(Mode::ServerSide);
             changed
         });
         // Before its first configure the mode simply rides along with it.
-        if changed && toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
+        if changed {
+            if toplevel.is_initial_configure_sent() {
+                toplevel.send_pending_configure();
+            }
+            self.relayout_for_decoration();
         }
-        changed
     }
 
     /// A decoration change only moves the layout when Paw2 draws bars.
@@ -79,22 +81,16 @@ pub(crate) fn has_titlebar(window: &Window) -> bool {
 
 impl XdgDecorationHandler for Paw2 {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        if self.configure_decoration(&toplevel) {
-            self.relayout_for_decoration();
-        }
+        self.configure_decoration(&toplevel);
     }
 
     /// Paw2 decides, whatever the app would prefer.
     fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: Mode) {
-        if self.configure_decoration(&toplevel) {
-            self.relayout_for_decoration();
-        }
+        self.configure_decoration(&toplevel);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        if self.configure_decoration(&toplevel) {
-            self.relayout_for_decoration();
-        }
+        self.configure_decoration(&toplevel);
     }
 }
 

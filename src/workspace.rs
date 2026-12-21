@@ -189,11 +189,8 @@ fn add_output(
     output: &Output,
     active: usize,
 ) {
-    if instance
-        .outputs
-        .iter()
-        .any(|item| item.name == output.name())
-    {
+    let output_name = output.name();
+    if instance.outputs.iter().any(|item| item.name == output_name) {
         return;
     }
     let Ok(group) = client.create_resource::<ExtWorkspaceGroupHandleV1, _, Paw2>(
@@ -216,14 +213,14 @@ fn add_output(
             instance.manager.version(),
             WorkspaceData {
                 manager: instance.manager.clone(),
-                output: output.name(),
+                output: output_name.clone(),
                 workspace: index,
             },
         ) else {
             continue;
         };
         instance.manager.workspace(&workspace);
-        workspace.id(format!("{}:{}", output.name(), index + 1));
+        workspace.id(format!("{}:{}", output_name, index + 1));
         workspace.name((index + 1).to_string());
         workspace.coordinates((index as u32).to_ne_bytes().to_vec());
         workspace.state(if index == active {
@@ -236,7 +233,7 @@ fn add_output(
         workspaces.push(workspace);
     }
     instance.outputs.push(OutputInstance {
-        name: output.name(),
+        name: output_name,
         group,
         workspaces,
     });

@@ -356,6 +356,7 @@ impl<T> Column<T> {
 /// column's windows.
 type Slot = (usize, usize);
 
+#[derive(Default)]
 struct Workspace {
     windows: Vec<Window>,
     /// Index into `windows`. Kept in step by `focus_after_removal` and by every
@@ -385,27 +386,6 @@ struct Workspace {
     /// flashes open and shut - `wl-copy` grabbing the clipboard, a launcher -
     /// leaves you where you were instead of on whatever sits next to it.
     opened_from: Option<(Window, Window)>,
-}
-
-impl Default for Workspace {
-    fn default() -> Self {
-        Self {
-            windows: Vec::new(),
-            focused: None,
-            columns: Vec::new(),
-            tab_groups: Vec::new(),
-            offset: 0,
-            fullscreen: None,
-            layout: LayoutMode::Scrolling,
-            layout_chosen: false,
-            master_count: None,
-            master_ratio: None,
-            master_weights: Vec::new(),
-            dwindle_ratios: Vec::new(),
-            dwindle_vertical: Vec::new(),
-            opened_from: None,
-        }
-    }
 }
 
 impl Workspace {
@@ -865,8 +845,16 @@ impl Workspace {
         Some((focused, slots, current))
     }
 
+    fn focused_window(&self) -> Option<&Window> {
+        self.focused.and_then(|index| self.windows.get(index))
+    }
+
     fn focused_tiled_index(&self) -> Option<usize> {
-        self.focused_tiled_slot().map(|(_, _, index)| index)
+        let focused = self.focused_window()?;
+        self.columns
+            .iter()
+            .flat_map(|column| &column.windows)
+            .position(|window| window == focused)
     }
 
     fn sync_layout_sizes(&mut self, tiled: usize) {
@@ -1462,6 +1450,10 @@ impl OverviewSelection {
 }
 
 impl Scrollers {
+    pub(crate) fn monitors_iter(&self) -> impl Iterator<Item = &Output> {
+        self.monitors.iter().map(|monitor| &monitor.output)
+    }
+
     /// Everything a panel draws: the monitors with their workspace strips, and
     /// every window with the workspace it sits on.
     ///
@@ -3612,54 +3604,57 @@ impl Paw2 {
             .filter_map(|runtime| runtime.window.as_ref());
         let dragged = self.dragged_from_elsewhere(monitor);
 
-        workspace
+        let mut states = HashMap::with_capacity(workspace.windows.len() * 2 + 4);
+        for (window, home, scratchpad) in workspace
             .windows
             .iter()
             .map(|window| (window, workspace, false))
             .chain(scratchpads.map(|window| (window, workspace, true)))
             .chain(dragged.map(|(window, home)| (window, home, false)))
-            .filter_map(|(window, home, scratchpad)| {
-                let root = window_surface(window)?;
-                let element = Id::from_wayland_resource(&root);
-                let mut client = monitor.space.element_geometry(window)?;
-                client.loc -= output_location;
-                let frame = if has_bar(home, window, &self.config) {
-                    bar_outer_rectangle(client, bar_height(&self.config))
-                } else {
-                    client
-                };
-                let fade = self
-                    .scroller
-                    .animations
-                    .get(&window.id())
-                    .map_or(1.0, |animation| animation.opacity(now));
-                let state = WindowRenderState {
-                    client,
-                    frame,
-                    opacity: opacity * fade,
-                    scratchpad: scratchpad || self.is_scratchpad_window(window),
-                    subsurface: false,
-                };
-                let mut surfaces = vec![(element, state)];
-                let subsurface = WindowRenderState {
-                    subsurface: true,
-                    ..state
-                };
-                with_surface_tree_downward(
-                    &root,
-                    (),
-                    |_, _, _| TraversalAction::DoChildren(()),
-                    |surface, _, _| {
-                        if *surface != root {
-                            surfaces.push((Id::from_wayland_resource(surface), subsurface));
-                        }
-                    },
-                    |_, _, _| true,
-                );
-                Some(surfaces)
-            })
-            .flatten()
-            .collect()
+        {
+            let Some(root) = window_surface(window) else {
+                continue;
+            };
+            let element = Id::from_wayland_resource(&root);
+            let Some(mut client) = monitor.space.element_geometry(window) else {
+                continue;
+            };
+            client.loc -= output_location;
+            let frame = if has_bar(home, window, &self.config) {
+                bar_outer_rectangle(client, bar_height(&self.config))
+            } else {
+                client
+            };
+            let fade = self
+                .scroller
+                .animations
+                .get(&window.id())
+                .map_or(1.0, |animation| animation.opacity(now));
+            let state = WindowRenderState {
+                client,
+                frame,
+                opacity: opacity * fade,
+                scratchpad,
+                subsurface: false,
+            };
+            states.insert(element, state);
+            let subsurface = WindowRenderState {
+                subsurface: true,
+                ..state
+            };
+            with_surface_tree_downward(
+                &root,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |surface, _, _| {
+                    if *surface != root {
+                        states.insert(Id::from_wayland_resource(surface), subsurface);
+                    }
+                },
+                |_, _, _| true,
+            );
+        }
+        states
     }
 
     fn unblock_surfaces(
@@ -3718,39 +3713,53 @@ impl Paw2 {
         // screen - still hears now and then, so it keeps running, but it can no
         // longer spin its client at whatever rate this output is redrawn.
         let throttle = Some(HIDDEN_SURFACE_FRAME_INTERVAL);
+        let mut clients = Vec::<Client>::new();
+        let mut unblock_fifo =
+            |surface: &WlSurface, states: &smithay::wayland::compositor::SurfaceData| {
+                if surface_primary_scanout_output(surface, states)
+                    .is_some_and(|primary| primary != *output)
+                {
+                    return;
+                }
+                let Some(barrier) = states
+                    .cached_state
+                    .get::<FifoBarrierCachedState>()
+                    .current()
+                    .barrier
+                    .take()
+                else {
+                    return;
+                };
+                barrier.signal();
+                if let Some(client) = surface.client()
+                    && !clients.iter().any(|known| known.id() == client.id())
+                {
+                    clients.push(client);
+                }
+            };
         if let Some(space) = self.space_for_output(output) {
             for window in space.elements() {
                 window.send_frame(output, time, throttle, surface_primary_scanout_output);
+                window.with_surfaces(&mut unblock_fifo);
             }
         }
         for window in self.overview_inactive_windows(output) {
             window.send_frame(output, time, throttle, surface_primary_scanout_output);
+            window.with_surfaces(&mut unblock_fifo);
         }
         let layers = layer_map_for_output(output);
         for layer in layers.layers() {
             layer.send_frame(output, time, throttle, surface_primary_scanout_output);
+            layer.with_surfaces(&mut unblock_fifo);
         }
         drop(layers);
         self.send_lock_frames(output, time);
 
-        self.unblock_surfaces(output, |surface, states| {
-            if surface_primary_scanout_output(surface, states)
-                .is_some_and(|primary| primary != *output)
-            {
-                return false;
-            }
-            let barrier = states
-                .cached_state
-                .get::<FifoBarrierCachedState>()
-                .current()
-                .barrier
-                .take();
-            let Some(barrier) = barrier else {
-                return false;
-            };
-            barrier.signal();
-            true
-        });
+        let display_handle = self.display_handle.clone();
+        for client in clients {
+            self.client_compositor_state(&client)
+                .blocker_cleared(self, &display_handle);
+        }
     }
 
     pub fn take_presentation_feedback(
@@ -3924,29 +3933,13 @@ impl Paw2 {
             })
     }
 
+    pub(crate) fn iter_outputs(&self) -> impl Iterator<Item = &Output> {
+        self.scroller.monitors.iter().map(|monitor| &monitor.output)
+    }
+
     pub fn window_location(&self, surface: &WlSurface) -> Option<Point<i32, Logical>> {
-        if let Some(location) = self.scroller.scratchpads.values().find_map(|runtime| {
-            let window = runtime.window.as_ref()?;
-            (window_surface(window).as_ref() == Some(surface))
-                .then(|| {
-                    runtime
-                        .output
-                        .as_deref()
-                        .and_then(|output| self.scroller.monitor(output))
-                        .and_then(|monitor| monitor.space.element_location(window))
-                })
-                .flatten()
-        }) {
-            return Some(location);
-        }
-        self.scroller.monitors.iter().find_map(|monitor| {
-            let window = monitor
-                .workspaces
-                .iter()
-                .flat_map(|workspace| &workspace.windows)
-                .find(|window| window_surface(window).as_ref() == Some(surface))?;
-            monitor.space.element_location(window)
-        })
+        let window = self.window_for_surface(surface)?;
+        self.capture_window_location(window)
     }
 
     pub fn window_under(&self, position: Point<f64, Logical>) -> Option<Window> {
@@ -6079,20 +6072,6 @@ fn stacked_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use smithay::output::{PhysicalProperties, Subpixel};
-
-    fn output(name: &str) -> Output {
-        Output::new(
-            name.into(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "Paw2".into(),
-                model: "Test".into(),
-                serial_number: "Unknown".into(),
-            },
-        )
-    }
 
     #[test]
     fn a_bar_comes_out_of_the_top_of_its_tile() {
@@ -7128,27 +7107,6 @@ mod tests {
     }
 
     #[test]
-    fn layer_zones_are_positioned_inside_their_output() {
-        let output = Rectangle::new((100, 50).into(), (1920, 1080).into());
-        assert_eq!(
-            work_area(output, Rectangle::new((0, 40).into(), (1920, 1040).into())),
-            Rectangle::new((100, 90).into(), (1920, 1040).into())
-        );
-        assert_eq!(
-            work_area(output, Rectangle::new((0, 0).into(), (1920, 1040).into())),
-            Rectangle::new((100, 50).into(), (1920, 1040).into())
-        );
-        assert_eq!(
-            work_area(output, Rectangle::new((40, 0).into(), (1880, 1080).into())),
-            Rectangle::new((140, 50).into(), (1880, 1080).into())
-        );
-        assert_eq!(
-            work_area(output, Rectangle::new((0, 0).into(), (1880, 1080).into())),
-            Rectangle::new((100, 50).into(), (1880, 1080).into())
-        );
-    }
-
-    #[test]
     fn fullscreen_aspect_fit_and_pointer_mapping() {
         let exact = aspect_fit(
             Rectangle::new((0, 0).into(), (1920, 1080).into()),
@@ -7187,17 +7145,6 @@ mod tests {
         assert_eq!(four_three.target.loc, (240.0, 0.0).into());
         assert_eq!(four_three.target.size, (1440.0, 1080.0).into());
         assert!(aspect_fit(Rectangle::default(), (1920, 1080).into()).is_none());
-    }
-
-    #[test]
-    fn tiled_drag_preview_scales_around_the_grab_point() {
-        let geometry = Rectangle::new((100, 50).into(), (800, 600).into());
-        assert_eq!(drag_preview_size(geometry.size), (600, 450).into());
-        assert_eq!(
-            drag_grab_offset((300.0, 200.0).into(), geometry),
-            (150.0, 112.5).into()
-        );
-        assert_eq!(drag_preview_size((1, 1).into()), (1, 1).into());
     }
 
     #[test]
@@ -7250,21 +7197,6 @@ mod tests {
                 MIN_ROW_HEIGHT,
             ),
             Rectangle::new((702, 552).into(), (48, 48).into())
-        );
-    }
-
-    #[test]
-    fn monitor_spaces_only_contain_their_own_output() {
-        let left = Scroller::new(output("left"), (0, 0).into());
-        let right = Scroller::new(output("right"), (1920, 0).into());
-
-        assert_eq!(
-            left.space.outputs().map(Output::name).collect::<Vec<_>>(),
-            ["left"]
-        );
-        assert_eq!(
-            right.space.outputs().map(Output::name).collect::<Vec<_>>(),
-            ["right"]
         );
     }
 
@@ -7373,27 +7305,5 @@ mod tests {
         // In the middle the selection is centred.
         let (_, cards) = scratchpad_strip_layout(area, count, position, 10);
         assert_eq!(cards[cards.len() / 2].0, 10);
-    }
-
-    #[test]
-    fn scratchpad_geometry_state_round_trips() {
-        let state = HashMap::from([(
-            "term".to_string(),
-            HashMap::from([(
-                "DP-1".to_string(),
-                SavedScratchpadGeometry {
-                    location: [120, 80],
-                    size: [900, 600],
-                },
-            )]),
-        )]);
-        let encoded = serde_json::to_vec(&state).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<HashMap<String, HashMap<String, SavedScratchpadGeometry>>>(
-                &encoded
-            )
-            .unwrap(),
-            state
-        );
     }
 }

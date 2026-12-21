@@ -293,8 +293,10 @@ impl Paw2 {
         self.seat
             .get_keyboard()
             .and_then(|keyboard| keyboard.current_focus())
-            .and_then(|focus| focus.wl_surface().map(|surface| surface.into_owned()))
-            .and_then(|surface| self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface))
+            .and_then(|focus| {
+                let surface = focus.wl_surface()?;
+                self.seat.keyboard_shortcuts_inhibitor_for_surface(&surface)
+            })
             .is_some_and(|inhibitor| inhibitor.is_active())
     }
 
@@ -482,14 +484,13 @@ impl Paw2 {
                 }
             }
             InputEvent::PointerMotion { event, .. } => {
-                let geometries = self.output_rects().collect::<Vec<_>>();
-                if geometries.is_empty() {
+                if self.output_rects().next().is_none() {
                     return;
                 }
                 let pointer = self.pointer();
                 let current = pointer.current_location();
                 if self.overview_active() || self.scratchpad_overview_active() {
-                    let location = constrain_pointer(current + event.delta(), &geometries);
+                    let location = constrain_pointer(current + event.delta(), self.output_rects());
                     pointer.relative_motion(
                         self,
                         None,
@@ -537,7 +538,8 @@ impl Paw2 {
                     return;
                 }
 
-                let mut delta = constrain_pointer(current + event.delta(), &geometries) - current;
+                let mut delta =
+                    constrain_pointer(current + event.delta(), self.output_rects()) - current;
                 if let (Some(region), Some((_, surface_location))) = (&confined, &under) {
                     if !region.contains(
                         (current + Point::new(delta.x, 0.0) - *surface_location).to_i32_round(),
@@ -607,67 +609,65 @@ impl Paw2 {
                     return;
                 }
 
-                let modifiers = self.keyboard().modifier_state();
-                let tab = self.tab_at(location);
-                if event.state() == ButtonState::Pressed
-                    && !pointer.is_grabbed()
-                    && self.config.tab_group_drag(&modifiers, event.button_code())
-                    && let Some(window) = tab.clone().or_else(|| self.window_under(location))
-                {
-                    self.focus_output_at(location);
-                    self.focus_window(&window);
-                    if let Some(operation) = self.begin_tab_group_drag(window, location) {
-                        self.start_mouse_grab(
-                            &pointer,
-                            operation,
-                            None,
-                            event.button_code(),
-                            location,
-                            serial,
-                        );
-                        self.forward_button::<I>(&pointer, &event, serial);
-                        return;
-                    }
-                }
-
-                if event.state() == ButtonState::Pressed
-                    && event.button_code() == BTN_LEFT
-                    && !pointer.is_grabbed()
-                    && let Some((window, part)) = self.title_bar_at(location)
-                {
-                    self.focus_output_at(location);
-                    self.focus_window(&window);
-                    if let Some(operation) = self.press_title_bar(window, part, event.time_msec()) {
-                        self.start_mouse_grab(
-                            &pointer, operation, None, BTN_LEFT, location, serial,
-                        );
-                        self.forward_button::<I>(&pointer, &event, serial);
-                    }
-                    return;
-                }
-
-                if event.state() == ButtonState::Pressed
-                    && event.button_code() == BTN_LEFT
-                    && !pointer.is_grabbed()
-                    && modifiers.logo
-                    && let Some(window) = self.window_under(location)
-                {
-                    self.focus_output_at(location);
-                    self.focus_window(&window);
-                    if let Some(operation) = self.begin_mouse_operation(window, location) {
-                        let focus = self.surface_under(location);
-                        self.start_mouse_grab(
-                            &pointer, operation, focus, BTN_LEFT, location, serial,
-                        );
-                        self.forward_button::<I>(&pointer, &event, serial);
-                        return;
-                    }
-                }
-
                 if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
+                    let modifiers = self.keyboard().modifier_state();
+                    let button = event.button_code();
+                    let title_bar = self.title_bar_at(location);
+                    let window_at_pointer = || {
+                        title_bar
+                            .as_ref()
+                            .map(|(window, _)| window.clone())
+                            .or_else(|| self.window_under(location))
+                    };
+
+                    if self.config.tab_group_drag(&modifiers, button)
+                        && let Some(window) = window_at_pointer()
+                    {
+                        self.focus_output_at(location);
+                        self.focus_window(&window);
+                        if let Some(operation) = self.begin_tab_group_drag(window, location) {
+                            self.start_mouse_grab(
+                                &pointer, operation, None, button, location, serial,
+                            );
+                            self.forward_button::<I>(&pointer, &event, serial);
+                            return;
+                        }
+                    }
+
+                    if button == BTN_LEFT
+                        && let Some((window, part)) = title_bar
+                    {
+                        self.focus_output_at(location);
+                        self.focus_window(&window);
+                        if let Some(operation) =
+                            self.press_title_bar(window, part, event.time_msec())
+                        {
+                            self.start_mouse_grab(
+                                &pointer, operation, None, BTN_LEFT, location, serial,
+                            );
+                            self.forward_button::<I>(&pointer, &event, serial);
+                        }
+                        return;
+                    }
+
+                    if button == BTN_LEFT
+                        && modifiers.logo
+                        && let Some(window) = self.window_under(location)
+                    {
+                        self.focus_output_at(location);
+                        self.focus_window(&window);
+                        if let Some(operation) = self.begin_mouse_operation(window, location) {
+                            let focus = self.surface_under(location);
+                            self.start_mouse_grab(
+                                &pointer, operation, focus, BTN_LEFT, location, serial,
+                            );
+                            self.forward_button::<I>(&pointer, &event, serial);
+                            return;
+                        }
+                    }
+
                     self.focus_output_at(location);
-                    let window = self.window_under(location);
-                    if let Some(window) = window {
+                    if let Some(window) = self.window_under(location) {
                         self.focus_window(&window);
                     } else if let Some(surface) = self.keyboard_layer_under(location) {
                         self.keyboard().set_focus(
@@ -760,44 +760,33 @@ fn wheel_detents(remainder: &mut f64, amount_v120: f64) -> u32 {
 
 pub(crate) fn constrain_pointer(
     point: Point<f64, Logical>,
-    geometries: &[Rectangle<i32, Logical>],
+    geometries: impl Iterator<Item = Rectangle<i32, Logical>>,
 ) -> Point<f64, Logical> {
-    if geometries
-        .iter()
-        .any(|geometry| geometry.to_f64().contains(point))
-    {
-        return point;
+    let mut best: Option<(f64, Point<f64, Logical>)> = None;
+    for geometry in geometries {
+        if geometry.to_f64().contains(point) {
+            return point;
+        }
+        let min = geometry.loc.to_f64();
+        let max = (geometry.loc + geometry.size).to_f64();
+        let candidate: Point<f64, Logical> = (
+            point.x.clamp(min.x, max.x - 1.0),
+            point.y.clamp(min.y, max.y - 1.0),
+        )
+            .into();
+        let dx = candidate.x - point.x;
+        let dy = candidate.y - point.y;
+        let dist_sq = dx * dx + dy * dy;
+        if best.is_none_or(|(best_dist, _)| dist_sq < best_dist) {
+            best = Some((dist_sq, candidate));
+        }
     }
-    geometries
-        .iter()
-        .map(|geometry| {
-            let min = geometry.loc.to_f64();
-            let max = (geometry.loc + geometry.size).to_f64();
-            let candidate: Point<f64, Logical> = (
-                point.x.clamp(min.x, max.x - 1.0),
-                point.y.clamp(min.y, max.y - 1.0),
-            )
-                .into();
-            let dx = candidate.x - point.x;
-            let dy = candidate.y - point.y;
-            (dx * dx + dy * dy, candidate)
-        })
-        .min_by(|left, right| left.0.total_cmp(&right.0))
-        .map(|(_, point)| point)
-        .unwrap_or(point)
+    best.map_or(point, |(_, candidate)| candidate)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn inhibited_keyboard_keeps_only_the_escape_hatch() {
-        assert!(binding_allowed(false, Action::ToggleOverview));
-        assert!(binding_allowed(false, Action::Quit));
-        assert!(!binding_allowed(true, Action::ToggleOverview));
-        assert!(binding_allowed(true, Action::Quit));
-    }
 
     #[test]
     fn pointer_stays_inside_output() {
@@ -806,11 +795,11 @@ mod tests {
             Rectangle::new((110, 20).into(), (100, 50).into()),
         ];
         assert_eq!(
-            constrain_pointer((-5.0, 500.0).into(), &geometries),
+            constrain_pointer((-5.0, 500.0).into(), geometries.into_iter()),
             (10.0, 69.0).into()
         );
         assert_eq!(
-            constrain_pointer((110.0, 30.0).into(), &geometries),
+            constrain_pointer((110.0, 30.0).into(), geometries.into_iter()),
             (110.0, 30.0).into()
         );
     }

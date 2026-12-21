@@ -297,7 +297,6 @@ impl Paw2 {
             .expect("the seat has had a pointer since startup")
     }
 
-    /// The seat's keyboard. See [`Self::pointer`].
     /// Tell panels when a key switched the keyboard layout (an xkb group
     /// toggle). Only the focused client hears `wl_keyboard` group changes, and
     /// a bar almost never has the focus.
@@ -333,10 +332,27 @@ impl Paw2 {
         }
     }
 
+    /// The seat's keyboard. See [`Self::pointer`].
     pub fn keyboard(&self) -> KeyboardHandle<Self> {
         self.seat
             .get_keyboard()
             .expect("the seat has had a keyboard since startup")
+    }
+
+    pub(crate) fn cursor_settings(
+        &self,
+        theme: &crate::config::ThemeConfig,
+    ) -> crate::cursor::CursorSettings {
+        self.cursor_defaults
+            .configured(theme.cursor_theme.as_deref(), theme.cursor_size)
+    }
+
+    pub(crate) fn focused_keyboard_surface(&self) -> Option<WlSurface> {
+        use smithay::wayland::seat::WaylandFocus;
+        self.seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .and_then(|focus| focus.wl_surface().map(|surface| surface.into_owned()))
     }
 
     pub fn begin_shutdown(&mut self) {
@@ -569,13 +585,9 @@ mod tests {
     }
 
     #[test]
-    fn system_programs_are_installed_by_root() {
+    fn installed_by_root_distinguishes_system_and_user_paths() {
         // Present on every distribution Paw2 supports.
         assert!(installed_by_root(Path::new("/usr/bin/env")));
-    }
-
-    #[test]
-    fn user_writable_programs_are_not_installed_by_root() {
         // The test binary itself lives in the user's build directory.
         let test_binary = std::env::current_exe().unwrap();
         assert!(!installed_by_root(&test_binary));

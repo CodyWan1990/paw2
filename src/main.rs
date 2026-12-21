@@ -120,7 +120,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The direct backend has already put the first frame on screen, so the rest
     // of the session handshake - four `gsettings`, a keyring daemon, D-Bus and
     // systemd - runs behind the desktop rather than in front of it.
-    apply_gsettings(theme_gsettings(&state.config.theme));
+    apply_gsettings_updates(
+        theme_gsettings(&state.config.theme)
+            .into_iter()
+            .map(|(key, value)| (key, Some(value))),
+    );
     if mode == Mode::Direct {
         initialize_keyring();
     }
@@ -133,10 +137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         update_graphical_session("start");
     }
 
-    let cursor_settings = state.cursor_defaults.configured(
-        state.config.theme.cursor_theme.as_deref(),
-        state.config.theme.cursor_size,
-    );
+    let cursor_settings = state.cursor_settings(&state.config.theme);
     for command in &state.config.autostart {
         if let Err(error) = spawn(command, &cursor_settings) {
             tracing::error!(
@@ -282,19 +283,17 @@ fn reload_config(state: &mut Paw2, config_watcher: &mut config::ConfigWatcher) {
     match config_watcher.reload() {
         Ok(Some(config)) => {
             let mut errors = drm::apply_monitor_changes(state, &config.monitors);
-            let desktop_theme_changes =
-                changed_desktop_gsettings(&state.config.theme, &config.theme);
-            let cursor_changes = changed_cursor_gsettings(&state.config.theme, &config.theme);
+            let desktop_theme_changes = changed(DESKTOP_KEYS, &state.config.theme, &config.theme);
+            let cursor_changes = changed(CURSOR_KEYS, &state.config.theme, &config.theme);
             let cursor_changed = state.config.theme.cursor_theme != config.theme.cursor_theme
                 || state.config.theme.cursor_size != config.theme.cursor_size;
             if cursor_changed {
                 match drm::reload_cursor(state, &config.theme) {
                     Ok(()) => {
-                        apply_gsettings_updates_in_background(cursor_changes);
-                        let settings = state.cursor_defaults.configured(
-                            config.theme.cursor_theme.as_deref(),
-                            config.theme.cursor_size,
-                        );
+                        if !cursor_changes.is_empty() {
+                            apply_gsettings_updates_in_background(cursor_changes);
+                        }
+                        let settings = state.cursor_settings(&config.theme);
                         if state.direct.is_some() {
                             update_cursor_activation_environment(&settings);
                         }
@@ -302,7 +301,9 @@ fn reload_config(state: &mut Paw2, config_watcher: &mut config::ConfigWatcher) {
                     Err(error) => errors.push(error),
                 }
             }
-            apply_gsettings_updates_in_background(desktop_theme_changes);
+            if !desktop_theme_changes.is_empty() {
+                apply_gsettings_updates_in_background(desktop_theme_changes);
+            }
             let restart_required = state.config.apply_runtime(config);
             state.set_middle_click_paste(state.config.input.middle_click_paste);
             state.reconcile_scratchpads();
@@ -343,24 +344,11 @@ fn run(command: &mut std::process::Command, step: &str) {
     }
 }
 
-/// Push variables into the D-Bus and systemd activation environment, so
-/// anything activated later - a portal, a user service - sees them.
-fn update_activation_environment<I, S>(variables: I, step: &str)
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
+fn import_activation_environment() {
     run(
         std::process::Command::new("dbus-update-activation-environment")
             .arg("--systemd")
-            .args(variables),
-        step,
-    );
-}
-
-fn import_activation_environment() {
-    update_activation_environment(
-        activation_environment(),
+            .args(activation_environment()),
         "import the portal activation environment",
     );
 }
@@ -456,21 +444,12 @@ fn apply_theme_environment(theme: &config::ThemeConfig) {
     }
 }
 
-fn apply_gsettings(settings: Vec<(&'static str, String)>) {
-    apply_gsettings_updates(
-        settings
-            .into_iter()
-            .map(|(key, value)| (key, Some(value)))
-            .collect(),
-    );
-}
-
 /// Every `gsettings` here is a cold process that loads glib and D-Bus-activates
 /// `dconf`, and that latency is the same whether one runs or four do. Spawning
 /// the whole set before waiting on any of it pays for it once.
 ///
 /// Waits, for startup: clients launched next must read the new values.
-fn apply_gsettings_updates(settings: Vec<(&'static str, Option<String>)>) {
+fn apply_gsettings_updates(settings: impl IntoIterator<Item = (&'static str, Option<String>)>) {
     for (key, mut child) in spawn_gsettings(settings) {
         match child.wait() {
             Ok(status) if status.success() => {}
@@ -483,7 +462,9 @@ fn apply_gsettings_updates(settings: Vec<(&'static str, Option<String>)>) {
 /// [`apply_gsettings_updates`] without the wait, for a config reload: a second
 /// of `gsettings` start-up there would be a second of frozen desktop. The
 /// fallback poll reaps them.
-fn apply_gsettings_updates_in_background(settings: Vec<(&'static str, Option<String>)>) {
+fn apply_gsettings_updates_in_background(
+    settings: impl IntoIterator<Item = (&'static str, Option<String>)>,
+) {
     children().extend(
         spawn_gsettings(settings)
             .into_iter()
@@ -492,9 +473,9 @@ fn apply_gsettings_updates_in_background(settings: Vec<(&'static str, Option<Str
 }
 
 fn spawn_gsettings(
-    settings: Vec<(&'static str, Option<String>)>,
+    settings: impl IntoIterator<Item = (&'static str, Option<String>)>,
 ) -> Vec<(&'static str, std::process::Child)> {
-    let mut running = Vec::with_capacity(settings.len());
+    let mut running = Vec::new();
     for (key, value) in settings {
         let mut command = std::process::Command::new("gsettings");
         command.arg(if value.is_some() { "set" } else { "reset" });
@@ -585,20 +566,6 @@ fn theme_gsettings(theme: &config::ThemeConfig) -> Vec<(&'static str, String)> {
         .into_iter()
         .flat_map(|keys| settings(keys, theme))
         .collect()
-}
-
-fn changed_cursor_gsettings(
-    current: &config::ThemeConfig,
-    updated: &config::ThemeConfig,
-) -> Vec<(&'static str, Option<String>)> {
-    changed(CURSOR_KEYS, current, updated)
-}
-
-fn changed_desktop_gsettings(
-    current: &config::ThemeConfig,
-    updated: &config::ThemeConfig,
-) -> Vec<(&'static str, Option<String>)> {
-    changed(DESKTOP_KEYS, current, updated)
 }
 
 /// Live children, so logging out does not leave them behind holding the login
@@ -814,20 +781,17 @@ mod tests {
     }
 
     #[test]
-    fn qt_platform_theme_replaces_the_gtk3_default() {
-        let theme = config::ThemeConfig {
+    fn maps_theme_to_desktop_interfaces() {
+        let qt_override = config::ThemeConfig {
             icon_theme: Some("Icons".into()),
             qt_platform_theme: Some("qt6ct".into()),
             ..Default::default()
         };
         assert_eq!(
-            theme_environment(&theme),
+            theme_environment(&qt_override),
             [("QT_QPA_PLATFORMTHEME", "qt6ct".into())]
         );
-    }
 
-    #[test]
-    fn maps_theme_to_desktop_interfaces() {
         let theme = config::ThemeConfig {
             cursor_theme: Some("Cursor".into()),
             cursor_size: Some(32),
@@ -849,25 +813,25 @@ mod tests {
         );
         assert_eq!(theme_gsettings(&theme).len(), 5);
         assert_eq!(
-            changed_cursor_gsettings(&config::ThemeConfig::default(), &theme),
+            changed(CURSOR_KEYS, &config::ThemeConfig::default(), &theme),
             [
                 ("cursor-theme", Some("Cursor".into())),
                 ("cursor-size", Some("32".into())),
             ]
         );
         assert_eq!(
-            changed_cursor_gsettings(&theme, &config::ThemeConfig::default()),
+            changed(CURSOR_KEYS, &theme, &config::ThemeConfig::default()),
             [("cursor-theme", None), ("cursor-size", None)]
         );
         assert_eq!(
-            changed_desktop_gsettings(&config::ThemeConfig::default(), &theme),
+            changed(DESKTOP_KEYS, &config::ThemeConfig::default(), &theme),
             [
                 ("icon-theme", Some("Icons".into())),
                 ("gtk-theme", Some("Gtk".into())),
             ]
         );
         assert_eq!(
-            changed_desktop_gsettings(&theme, &config::ThemeConfig::default()),
+            changed(DESKTOP_KEYS, &theme, &config::ThemeConfig::default()),
             [("icon-theme", None), ("gtk-theme", None)]
         );
     }

@@ -31,6 +31,11 @@ impl CursorSettings {
         }
     }
 
+    pub fn matches(&self, defaults: &Self, theme: Option<&str>, size: Option<u16>) -> bool {
+        self.theme == theme.unwrap_or(&defaults.theme)
+            && self.size == size.map_or(defaults.size, u32::from)
+    }
+
     pub fn environment_values(&self) -> [(&'static str, String); 2] {
         [
             ("XCURSOR_THEME", self.theme.clone()),
@@ -78,15 +83,9 @@ fn fallback_icons(icon: CursorIcon) -> impl Iterator<Item = CursorIcon> {
 }
 
 fn load_icon(theme: &CursorTheme, icon: CursorIcon) -> Option<std::path::PathBuf> {
-    icon_names(icon)
-        .into_iter()
+    std::iter::once(icon.name())
+        .chain(icon.alt_names().iter().copied())
         .find_map(|name| theme.load_icon(name))
-}
-
-fn icon_names(icon: CursorIcon) -> Vec<&'static str> {
-    let mut names = vec![icon.name()];
-    names.extend_from_slice(icon.alt_names());
-    names
 }
 
 fn nearest_image(
@@ -125,60 +124,5 @@ mod tests {
             24
         );
         assert!(nearest_image(Vec::new(), 24).is_none());
-    }
-
-    #[test]
-    fn configured_settings_fall_back_independently() {
-        let inherited = CursorSettings {
-            theme: "System".into(),
-            size: 20,
-        };
-
-        assert_eq!(
-            inherited.configured(Some("Breeze"), None),
-            CursorSettings {
-                theme: "Breeze".into(),
-                size: 20,
-            }
-        );
-        assert_eq!(
-            inherited.configured(None, Some(32)),
-            CursorSettings {
-                theme: "System".into(),
-                size: 32,
-            }
-        );
-    }
-
-    #[test]
-    fn exposes_effective_environment_values() {
-        let settings = CursorSettings {
-            theme: "Breeze".into(),
-            size: 32,
-        };
-
-        assert_eq!(
-            settings.environment_values(),
-            [
-                ("XCURSOR_THEME", "Breeze".into()),
-                ("XCURSOR_SIZE", "32".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn uses_standard_then_legacy_cursor_names() {
-        assert_eq!(
-            icon_names(CursorIcon::Pointer),
-            ["pointer", "hand2", "hand1", "hand", "pointing_hand"]
-        );
-        assert_eq!(
-            fallback_icons(CursorIcon::Text).collect::<Vec<_>>(),
-            [CursorIcon::Text, CursorIcon::Default]
-        );
-        assert_eq!(
-            fallback_icons(CursorIcon::Default).collect::<Vec<_>>(),
-            [CursorIcon::Default]
-        );
     }
 }

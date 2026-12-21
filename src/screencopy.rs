@@ -124,9 +124,13 @@ impl ScreencopyState {
     }
 
     pub(crate) fn fail_output(&mut self, output: &Output) {
-        for capture in self.take_for_output(output) {
-            capture.frame.fail(CaptureFailureReason::Stopped);
-        }
+        self.sweep_orphans();
+        self.fail_matching(|capture| {
+            matches!(
+                &capture.target,
+                CaptureTarget::Output(target) if target.upgrade().as_ref() == Some(output)
+            )
+        });
     }
 }
 

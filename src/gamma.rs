@@ -169,35 +169,26 @@ impl Dispatch<ZwlrGammaControlV1, GammaControlData> for Paw2 {
     ) {
         match request {
             zwlr_gamma_control_v1::Request::SetGamma { fd } => {
-                if !state
+                let Some(index) = state
                     .gamma
                     .controls
                     .iter()
-                    .any(|control| control.resource == *resource)
-                {
+                    .position(|control| control.resource == *resource)
+                else {
                     // Already failed; the client has not noticed yet.
                     return;
-                }
+                };
                 let applied = read_ramp(File::from(fd), data.size).and_then(|ramp| {
                     let output = state
-                        .outputs()
-                        .into_iter()
+                        .iter_outputs()
                         .find(|output| output.name() == data.output)
+                        .cloned()
                         .ok_or_else(|| "the output is gone".to_string())?;
                     crate::drm::set_gamma(state, &output, Some(&ramp))?;
                     Ok(ramp)
                 });
                 match applied {
-                    Ok(ramp) => {
-                        if let Some(control) = state
-                            .gamma
-                            .controls
-                            .iter_mut()
-                            .find(|control| control.resource == *resource)
-                        {
-                            control.ramp = Some(ramp);
-                        }
-                    }
+                    Ok(ramp) => state.gamma.controls[index].ramp = Some(ramp),
                     Err(error) => {
                         tracing::warn!(%error, output = %data.output, "rejected a gamma ramp");
                         resource.failed();
@@ -224,13 +215,22 @@ impl Paw2 {
     /// Release `data.output` only if `resource` is the control that owns it; a
     /// refused second control must not reset the owner's ramp.
     fn release_gamma_of(&mut self, resource: &ZwlrGammaControlV1, data: &GammaControlData) {
-        let owns = self
+        if let Some(index) = self
             .gamma
             .controls
             .iter()
-            .any(|control| control.resource == *resource);
-        if owns {
-            self.release_gamma(&data.output);
+            .position(|control| control.resource == *resource)
+        {
+            self.gamma.controls.swap_remove(index);
+            let output = self
+                .iter_outputs()
+                .find(|output| output.name() == data.output)
+                .cloned();
+            if let Some(output) = output
+                && let Err(error) = crate::drm::set_gamma(self, &output, None)
+            {
+                tracing::warn!(%error, output = %output.name(), "could not restore the gamma ramp");
+            }
         }
     }
 }

@@ -65,6 +65,13 @@ pub fn start(handle: LoopHandle<'static, Paw2>, state: &mut Paw2) -> io::Result<
     Ok(display_number)
 }
 
+impl Paw2 {
+    fn update_x11_floating(&mut self, window: &X11Surface) {
+        self.refresh_x11_floating(window);
+        crate::drm::redraw(self);
+    }
+}
+
 impl XWaylandShellHandler for Paw2 {
     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
         &mut self.xwayland_shell_state
@@ -169,8 +176,7 @@ impl XwmHandler for Paw2 {
                 | WmWindowProperty::TransientFor
                 | WmWindowProperty::WindowType
         ) {
-            self.refresh_x11_floating(&window);
-            crate::drm::redraw(self);
+            self.update_x11_floating(&window);
         }
     }
 
@@ -211,13 +217,11 @@ impl XwmHandler for Paw2 {
     }
 
     fn modal_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        self.refresh_x11_floating(&window);
-        crate::drm::redraw(self);
+        self.update_x11_floating(&window);
     }
 
     fn unmodal_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        self.refresh_x11_floating(&window);
-        crate::drm::redraw(self);
+        self.update_x11_floating(&window);
     }
 
     fn resize_request(

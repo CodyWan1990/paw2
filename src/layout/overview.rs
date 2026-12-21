@@ -268,8 +268,11 @@ impl Paw2 {
         self.retarget_overview(true);
     }
 
-    pub(crate) fn move_overview_column(&mut self, delta: i32) {
-        let Some(selection) = self.scroller.overview.clone() else {
+    fn move_overview_window(
+        &mut self,
+        neighbor: impl FnOnce(&Workspace, usize) -> Option<usize>,
+    ) {
+        let Some(selection) = self.scroller.overview.as_ref() else {
             return;
         };
         let Some(window) = selection.window else {
@@ -279,7 +282,7 @@ impl Paw2 {
             .scroller
             .monitor(&selection.output)
             .and_then(|monitor| monitor.workspaces.get(selection.workspace))
-            .and_then(|workspace| workspace.overview_column_neighbor(window, delta))
+            .and_then(|workspace| neighbor(workspace, window))
         else {
             return;
         };
@@ -287,23 +290,16 @@ impl Paw2 {
         self.retarget_overview(true);
     }
 
+    pub(crate) fn move_overview_column(&mut self, delta: i32) {
+        self.move_overview_window(|workspace, window| {
+            workspace.overview_column_neighbor(window, delta)
+        });
+    }
+
     pub(crate) fn move_overview_row(&mut self, delta: i32) {
-        let Some(selection) = self.scroller.overview.clone() else {
-            return;
-        };
-        let Some(window) = selection.window else {
-            return;
-        };
-        let Some(target) = self
-            .scroller
-            .monitor(&selection.output)
-            .and_then(|monitor| monitor.workspaces.get(selection.workspace))
-            .and_then(|workspace| workspace.overview_row_neighbor(window, delta))
-        else {
-            return;
-        };
-        self.scroller.overview.as_mut().unwrap().window = Some(target);
-        self.retarget_overview(true);
+        self.move_overview_window(|workspace, window| {
+            workspace.overview_row_neighbor(window, delta)
+        });
     }
 
     pub(crate) fn move_overview_monitor(&mut self, delta: i32) {

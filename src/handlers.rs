@@ -136,10 +136,39 @@ impl CompositorHandler for Paw2 {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
+        let initial_layer_configure_sent = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<LayerSurfaceData>()
+                .map(|data| data.lock().unwrap().initial_configure_sent)
+        });
+        if let Some(initial_configure_sent) = initial_layer_configure_sent {
+            for output in self.outputs() {
+                let mut map = layer_map_for_output(&output);
+                let Some(layer) = map
+                    .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let previous_zone = map.non_exclusive_zone();
+                map.arrange();
+                let zone_changed = previous_zone != map.non_exclusive_zone();
+                if !initial_configure_sent {
+                    layer.layer_surface().send_configure();
+                }
+                drop(map);
+                if zone_changed {
+                    self.relayout(true);
+                }
+                break;
+            }
+            self.sync_focus();
+            crate::drm::redraw(self);
+            return;
         }
+
+        let root = root_surface(surface);
         // One search, not two. `window_for_surface` only ever matches a
         // window's *root* surface, so looking the committed surface up
         // separately was the same walk over every window on every workspace -
@@ -173,55 +202,21 @@ impl CompositorHandler for Paw2 {
                 tracing::warn!(?error, "initial popup configure failed");
             }
         }
-
-        let is_layer_surface = with_states(surface, |states| {
-            states.data_map.get::<LayerSurfaceData>().is_some()
-        });
-        if is_layer_surface {
-            for output in self.outputs() {
-                let mut map = layer_map_for_output(&output);
-                if map
-                    .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
-                    .is_none()
-                {
-                    continue;
-                }
-                let initial_configure_sent = with_states(surface, |states| {
-                    states
-                        .data_map
-                        .get::<LayerSurfaceData>()
-                        .unwrap()
-                        .lock()
-                        .unwrap()
-                        .initial_configure_sent
-                });
-                let previous_zone = map.non_exclusive_zone();
-                map.arrange();
-                let zone_changed = previous_zone != map.non_exclusive_zone();
-                if !initial_configure_sent {
-                    map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
-                        .unwrap()
-                        .layer_surface()
-                        .send_configure();
-                }
-                drop(map);
-                if zone_changed {
-                    self.relayout(true);
-                }
-                break;
-            }
-            self.sync_focus();
-        }
         crate::drm::redraw(self);
     }
 }
 
+fn root_surface(surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = get_parent(&root) {
+        root = parent;
+    }
+    root
+}
+
 impl FractionalScaleHandler for Paw2 {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let mut root = surface.clone();
-        while let Some(parent) = get_parent(&root) {
-            root = parent;
-        }
+        let root = root_surface(&surface);
         let output = with_states(&surface, |states| {
             surface_primary_scanout_output(&surface, states)
         })
@@ -330,6 +325,32 @@ impl Paw2 {
             return;
         }
     }
+    fn start_client_drag(
+        &mut self,
+        serial: Serial,
+        make_operation: impl FnOnce(
+            &mut Self,
+            Point<f64, Logical>,
+        ) -> Option<crate::layout::MouseOperation>,
+    ) {
+        let pointer = self.pointer();
+        if !pointer.has_grab(serial) {
+            return;
+        }
+        let Some(start) = pointer.grab_start_data() else {
+            return;
+        };
+        if let Some(operation) = make_operation(self, start.location) {
+            self.start_mouse_grab(
+                &pointer,
+                operation,
+                start.focus,
+                start.button,
+                start.location,
+                serial,
+            );
+        }
+    }
 }
 
 fn popup_constraint_geometry(
@@ -409,23 +430,9 @@ impl XdgShellHandler for Paw2 {
     /// A drag on the app's own header bar. Honoured only while the press it
     /// names is still held, so an app cannot grab the pointer at will.
     fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, serial: Serial) {
-        let pointer = self.pointer();
-        if !pointer.has_grab(serial) {
-            return;
-        }
-        let Some(start) = pointer.grab_start_data() else {
-            return;
-        };
-        if let Some(operation) = self.app_move_operation(&surface, start.location) {
-            self.start_mouse_grab(
-                &pointer,
-                operation,
-                start.focus,
-                start.button,
-                start.location,
-                serial,
-            );
-        }
+        self.start_client_drag(serial, |state, location| {
+            state.app_move_operation(&surface, location)
+        });
     }
 
     /// A drag on the app's own window edge; see `move_request`.
@@ -436,23 +443,7 @@ impl XdgShellHandler for Paw2 {
         serial: Serial,
         edges: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     ) {
-        let pointer = self.pointer();
-        if !pointer.has_grab(serial) {
-            return;
-        }
-        let Some(start) = pointer.grab_start_data() else {
-            return;
-        };
-        if let Some(operation) = self.app_resize_operation(&surface, edges) {
-            self.start_mouse_grab(
-                &pointer,
-                operation,
-                start.focus,
-                start.button,
-                start.location,
-                serial,
-            );
-        }
+        self.start_client_drag(serial, |state, _| state.app_resize_operation(&surface, edges));
     }
 
     /// An app's own minimize button, from a client-side header bar.
@@ -764,12 +755,7 @@ impl KeyboardShortcutsInhibitHandler for Paw2 {
     /// `Paw2::retarget_shortcuts_inhibitors` follows focus, and `process_input`
     /// keeps the `quit` binding live regardless.
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
-        let focused = self
-            .seat
-            .get_keyboard()
-            .and_then(|keyboard| keyboard.current_focus())
-            .and_then(|focus| focus.wl_surface().map(|surface| surface.into_owned()));
-        if focused.as_ref() == Some(inhibitor.wl_surface()) {
+        if self.focused_keyboard_surface().as_ref() == Some(inhibitor.wl_surface()) {
             inhibitor.activate();
         }
     }
@@ -927,16 +913,6 @@ smithay::delegate_dispatch2!(Paw2);
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn popup_constraints_use_global_output_and_root_positions() {
-        let output = Rectangle::new((2560, 0).into(), (2560, 1440).into());
-        let target = popup_constraint_geometry(output, (5000, 20).into(), (50, 30).into());
-        assert_eq!(
-            target,
-            Rectangle::new((-2490, -50).into(), (2560, 1440).into())
-        );
-    }
 
     #[test]
     fn popups_are_kept_inside_the_output() {

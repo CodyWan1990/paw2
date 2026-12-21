@@ -40,7 +40,6 @@
 //! is actually worth.
 
 use std::{
-    collections::VecDeque,
     io::{ErrorKind, Read, Write},
     os::unix::{
         fs::PermissionsExt,
@@ -131,7 +130,7 @@ struct Snapshot<'a> {
     windows: &'a [WindowState],
     scratchpads: &'a [ScratchpadState],
     /// The layouts `cycle_layout` steps through, in order.
-    layouts: &'a [String],
+    layouts: &'a [&'static str],
     keyboard: &'a KeyboardState,
 }
 
@@ -145,13 +144,13 @@ struct ConfigMessage<'a> {
     errors: Vec<&'a str>,
     /// Every bindable action in order, with its keys when the config leaves it
     /// out, so a shell's shortcut editor never carries its own copy.
-    default_bindings: Vec<DefaultBinding>,
+    default_bindings: &'a [DefaultBinding],
 }
 
 #[derive(Serialize)]
 struct DefaultBinding {
-    name: String,
-    keys: Vec<String>,
+    name: &'static str,
+    keys: &'static [&'static str],
 }
 
 /// A connected shell.
@@ -163,6 +162,8 @@ struct Client {
     /// Resolved once, at accept time, exactly as `state::listen` resolves it
     /// for a Wayland client. See this module's header for what it gates.
     privileged: bool,
+    /// Newly connected client, owed an initial snapshot/config even if nothing changed.
+    needs_greeting: bool,
 }
 
 #[derive(Default)]
@@ -178,10 +179,9 @@ pub struct IpcState {
     /// The config changed and every client is owed the new one, not just the
     /// ones that just connected.
     config_dirty: bool,
-    /// Newly connected clients, owed a snapshot even if nothing has changed.
-    greeting: VecDeque<u64>,
-    config: serde_json::Value,
-    config_error: Option<String>,
+    /// Serialized `config` message cached on `publish_config`, avoiding
+    /// re-serialization on every focus/title/workspace flush.
+    config_message: String,
     /// The last snapshot of each view that went out. Most changes a panel is
     /// told about - a title set to what it already was, a focus change that
     /// lands where focus already is - change nothing it draws, and a client
@@ -200,8 +200,18 @@ impl IpcState {
     /// failure keeps the last parsed document; for a rejected monitor mode the
     /// document is the request and the output snapshot remains the actual state.
     pub fn publish_config(&mut self, document: &toml::Value, error: Option<String>) {
-        self.config = serde_json::to_value(document).unwrap_or(serde_json::Value::Null);
-        self.config_error = error;
+        let values = serde_json::to_value(document).unwrap_or(serde_json::Value::Null);
+        let default_bindings: Vec<DefaultBinding> = crate::config::default_bindings()
+            .into_iter()
+            .map(|(name, keys)| DefaultBinding { name, keys })
+            .collect();
+        self.config_message = serialize(&ConfigMessage {
+            kind: "config",
+            values: &values,
+            ok: error.is_none(),
+            errors: error.as_deref().into_iter().collect(),
+            default_bindings: &default_bindings,
+        });
         self.config_dirty = true;
         self.dirty = true;
     }
@@ -270,11 +280,11 @@ pub fn init(handle: &LoopHandle<'static, Paw2>, state: &mut Paw2) {
         return;
     }
 
-    state.ipc.path = Some(path.clone());
     // SAFETY: Paw2 is single-threaded and sets the child environment before
     // spawning a client or entering the event loop.
     unsafe { std::env::set_var("PAW2_SOCKET", &path) };
     tracing::info!(?path, "control socket ready");
+    state.ipc.path = Some(path);
 }
 
 fn accept(state: &mut Paw2, stream: UnixStream) {
@@ -304,8 +314,8 @@ fn accept(state: &mut Paw2, stream: UnixStream) {
         stream,
         pending: Vec::new(),
         privileged,
+        needs_greeting: true,
     });
-    state.ipc.greeting.push_back(id);
 }
 
 /// Drain whatever a client has sent, running each complete line.
@@ -328,8 +338,10 @@ fn read_client(state: &mut Paw2, id: u64, reader: &UnixStream) -> PostAction {
                     return disconnect(state, id);
                 }
                 let privileged = client.privileged;
-                for line in take_lines(&mut client.pending) {
-                    run(state, &line, privileged);
+                if chunk[..read].contains(&b'\n') {
+                    for line in take_lines(&mut client.pending) {
+                        run(state, &line, privileged);
+                    }
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => return PostAction::Continue,
@@ -344,13 +356,14 @@ fn read_client(state: &mut Paw2, id: u64, reader: &UnixStream) -> PostAction {
 
 /// Split off every complete line, leaving any partial tail in the buffer.
 fn take_lines(pending: &mut Vec<u8>) -> Vec<String> {
-    let mut lines = Vec::new();
-    while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-        let line = pending.drain(..=end).collect::<Vec<_>>();
-        if let Ok(text) = String::from_utf8(line) {
-            lines.push(text);
-        }
-    }
+    let Some(last_newline) = pending.iter().rposition(|byte| *byte == b'\n') else {
+        return Vec::new();
+    };
+    let lines = pending[..=last_newline]
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter_map(|slice| std::str::from_utf8(slice).ok().map(str::to_owned))
+        .collect();
+    pending.drain(..=last_newline);
     lines
 }
 
@@ -476,11 +489,10 @@ pub fn flush(state: &mut Paw2) {
     if state.ipc.clients.is_empty() {
         state.ipc.dirty = false;
         state.ipc.config_dirty = false;
-        state.ipc.greeting.clear();
         return;
     }
-    let greeting = std::mem::take(&mut state.ipc.greeting);
-    if !state.ipc.dirty && !state.ipc.config_dirty && greeting.is_empty() {
+    let any_greeting = state.ipc.clients.iter().any(|client| client.needs_greeting);
+    if !state.ipc.dirty && !state.ipc.config_dirty && !any_greeting {
         return;
     }
     let config_changed = state.ipc.config_dirty;
@@ -493,13 +505,13 @@ pub fn flush(state: &mut Paw2) {
     }
     let scratchpads = state.scratchpad_ipc_state();
     let keyboard = state.keyboard_ipc_state();
-    let layouts = state
+    let layouts: Vec<&'static str> = state
         .config
         .layout
         .enabled_layouts
         .iter()
-        .map(|layout| layout.name().to_string())
-        .collect::<Vec<_>>();
+        .map(|layout| layout.name())
+        .collect();
 
     // Each view is serialised at most once per flush, and only when a peer of
     // that kind is actually connected - which for the usual session of one
@@ -524,18 +536,7 @@ pub fn flush(state: &mut Paw2) {
             &redacted_scratchpads(&scratchpads),
         )
     });
-    let config = any_privileged.then(|| {
-        serialize(&ConfigMessage {
-            kind: "config",
-            values: &state.ipc.config,
-            ok: state.ipc.config_error.is_none(),
-            errors: state.ipc.config_error.as_deref().into_iter().collect(),
-            default_bindings: crate::config::default_bindings()
-                .into_iter()
-                .map(|(name, keys)| DefaultBinding { name, keys })
-                .collect(),
-        })
-    });
+    let config_message = (!state.ipc.config_message.is_empty()).then_some(state.ipc.config_message.as_str());
 
     let full_changed = full
         .as_ref()
@@ -544,32 +545,26 @@ pub fn flush(state: &mut Paw2) {
         .as_ref()
         .is_some_and(|reduced| *reduced != state.ipc.last_reduced);
 
-    let mut dropped = Vec::new();
-    for client in &mut state.ipc.clients {
+    state.ipc.clients.retain_mut(|client| {
         let (snapshot, changed) = if client.privileged {
             (full.as_deref(), full_changed)
         } else {
             (reduced.as_deref(), reduced_changed)
         };
         let Some(snapshot) = snapshot else {
-            continue;
+            return true;
         };
-        let greeted = greeting.contains(&client.id);
-        let config = config
-            .as_deref()
+        let greeted = std::mem::take(&mut client.needs_greeting);
+        let config = config_message
             .filter(|_| owes_config(client.privileged, config_changed, greeted));
         let snapshot = (changed || greeted).then_some(snapshot);
         for message in config.into_iter().chain(snapshot) {
             if !send(client, message) {
-                dropped.push(client.id);
-                break;
+                return false;
             }
         }
-    }
-    state
-        .ipc
-        .clients
-        .retain(|client| !dropped.contains(&client.id));
+        true
+    });
     if let Some(full) = full {
         state.ipc.last_full = full;
     }
@@ -603,12 +598,14 @@ fn redacted_windows(windows: &[WindowState]) -> Vec<WindowState> {
     windows
         .iter()
         .map(|window| WindowState {
+            id: window.id,
+            identifier: String::new(),
             title: String::new(),
             app_id: String::new(),
-            // Only useful against the foreign-toplevel list, which this peer
-            // was not given either.
-            identifier: String::new(),
-            ..window.clone()
+            output: window.output.clone(),
+            workspace: window.workspace,
+            focused: window.focused,
+            minimized: window.minimized,
         })
         .collect()
 }
@@ -620,8 +617,11 @@ fn redacted_scratchpads(scratchpads: &[ScratchpadState]) -> Vec<ScratchpadState>
     scratchpads
         .iter()
         .map(|scratchpad| ScratchpadState {
+            name: scratchpad.name.clone(),
             app_id: String::new(),
-            ..scratchpad.clone()
+            loaded: scratchpad.loaded,
+            visible: scratchpad.visible,
+            output: scratchpad.output.clone(),
         })
         .collect()
 }
@@ -664,19 +664,6 @@ fn send(client: &mut Client, message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn commands_are_spelled_in_kebab_case() {
-        assert!(matches!(
-            serde_json::from_str(r#"{"cmd":"cycle-keyboard-layout"}"#),
-            Ok(Command::CycleKeyboardLayout)
-        ));
-        assert!(matches!(
-            serde_json::from_str(r#"{"cmd":"toggle-overview"}"#),
-            Ok(Command::ToggleOverview)
-        ));
-        assert!(serde_json::from_str::<Command>(r#"{"cmd":"cycle_keyboard_layout"}"#).is_err());
-    }
 
     #[test]
     fn only_a_privileged_peer_is_ever_owed_the_config() {

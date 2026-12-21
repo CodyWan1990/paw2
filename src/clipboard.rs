@@ -185,15 +185,16 @@ impl Paw2 {
             return;
         }
         let mime_types: Vec<String> = TEXT_MIME_TYPES.map(String::from).into();
+        let x11_mimes = self.xwm.is_some().then(|| mime_types.clone());
         set_data_device_selection(
             &self.display_handle,
             &self.seat,
-            mime_types.clone(),
+            mime_types,
             SelectionOwner::Paw2(text.into()),
         );
         // Smithay only reports selections clients set, so X11 is told here.
-        if let Some(xwm) = self.xwm.as_mut()
-            && let Err(error) = xwm.new_selection(SelectionTarget::Clipboard, Some(mime_types))
+        if let (Some(xwm), Some(x11_mimes)) = (self.xwm.as_mut(), x11_mimes)
+            && let Err(error) = xwm.new_selection(SelectionTarget::Clipboard, Some(x11_mimes))
         {
             tracing::warn!(?error, "could not hand the copied text to X11");
         }
@@ -212,17 +213,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefers_utf8_text() {
+    fn preferred_text_mime_picks_utf8_and_skips_non_text() {
         let offered = ["STRING", "text/plain", "text/plain;charset=utf-8"].map(String::from);
         assert_eq!(
             preferred_text_mime(&offered).as_deref(),
             Some("text/plain;charset=utf-8")
         );
-    }
-
-    #[test]
-    fn skips_selections_without_text() {
-        let offered = ["image/png", "text/uri-list"].map(String::from);
-        assert_eq!(preferred_text_mime(&offered), None);
+        let non_text = ["image/png", "text/uri-list"].map(String::from);
+        assert_eq!(preferred_text_mime(&non_text), None);
     }
 }

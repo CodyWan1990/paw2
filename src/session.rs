@@ -175,18 +175,19 @@ impl Paw2 {
     /// `output` has shown the frame it queued last. Once every output has
     /// shown a locked frame, the locker is told the session is locked.
     pub(crate) fn session_lock_frame_presented(&mut self, output: &Output) {
-        let outputs = self.outputs();
         let LockStatus::Pending {
             queued, presented, ..
         } = &mut self.session.lock
         else {
             return;
         };
-        if queued.contains(&output.name()) {
-            presented.insert(output.name());
+        let name = output.name();
+        if queued.contains(&name) {
+            presented.insert(name);
         }
-        let blanked = outputs
-            .iter()
+        let blanked = self
+            .scroller
+            .monitors_iter()
             .all(|output| presented.contains(&output.name()));
         if blanked {
             self.confirm_lock();
