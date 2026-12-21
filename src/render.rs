@@ -867,7 +867,12 @@ impl Effects {
             if self.appearance.corner_radius != appearance.corner_radius {
                 self.unfocused_rings.clear();
             }
-            if self.appearance.blur_radius != appearance.blur_radius {
+            if self.appearance.blur_radius != appearance.blur_radius
+                || self.appearance.window_blur != appearance.window_blur
+                || self.appearance.window_blur_radius != appearance.window_blur_radius
+                || self.appearance.shell_blur != appearance.shell_blur
+                || self.appearance.shell_blur_radius != appearance.shell_blur_radius
+            {
                 self.blur_commit.increment();
             }
             if self.blur_programs.is_none() && appearance.blur_enabled() {
@@ -1379,6 +1384,9 @@ impl Effects {
         workspace: usize,
         card: Rectangle<i32, Logical>,
     ) -> Option<PixelShaderElement> {
+        if !self.appearance.overview_shadows {
+            return None;
+        }
         let program = self.shadow_program.clone()?;
         let spread = ((f64::from(card.size.h) * OVERVIEW_SHADOW_SPREAD).round() as i32).max(1);
         let offset = (f64::from(card.size.h) * OVERVIEW_SHADOW_OFFSET).round() as i32;
@@ -1464,7 +1472,19 @@ impl Effects {
         output_bounds: Rectangle<i32, Physical>,
         window_state: Option<WindowRenderState>,
     ) -> Vec<BlurElement> {
-        if !self.appearance.blur_enabled() {
+        let is_window = matches!(element, SpaceRenderElements::Element(_));
+        let (enabled, logical_radius) = if is_window {
+            (
+                self.appearance.window_blur_enabled(),
+                self.appearance.effective_window_blur_radius(),
+            )
+        } else {
+            (
+                self.appearance.shell_blur_enabled(),
+                self.appearance.effective_shell_blur_radius(),
+            )
+        };
+        if !enabled {
             return Vec::new();
         }
         let Some(programs) = &self.blur_programs else {
@@ -1485,7 +1505,7 @@ impl Effects {
                     )
                 })
                 .collect()
-            } else if matches!(element, SpaceRenderElements::Element(_)) {
+            } else if is_window {
                 let Some(WindowRenderState {
                     client: window_geometry,
                     ..
@@ -1509,7 +1529,7 @@ impl Effects {
                 return Vec::new();
             };
 
-        let radius = (self.appearance.blur_radius as f64 * scale.x).ceil() as i32;
+        let radius = (logical_radius as f64 * scale.x).ceil() as i32;
         rectangles
             .into_iter()
             .enumerate()
@@ -1942,7 +1962,7 @@ fn shadow_area(
     window: Rectangle<i32, Logical>,
     appearance: &AppearanceConfig,
 ) -> Rectangle<i32, Logical> {
-    let radius = appearance.shadow_radius;
+    let radius = appearance.effective_shadow_radius();
     Rectangle::new(
         (
             window.loc.x - radius + appearance.shadow_offset_x,
@@ -1956,7 +1976,7 @@ fn shadow_area(
 fn shadow_uniforms(appearance: &AppearanceConfig) -> Vec<Uniform<'static>> {
     vec![
         Uniform::new("corner_radius", appearance.corner_radius as f32),
-        Uniform::new("spread", appearance.shadow_radius as f32),
+        Uniform::new("spread", appearance.effective_shadow_radius() as f32),
         Uniform::new("shadow_color", appearance.shadow_color),
         Uniform::new(
             "window_offset",
@@ -2213,12 +2233,18 @@ mod tests {
             focus_ring_width: 1,
             focus_ring_color: [0.0, 0.0, 0.0, 1.0],
             corner_radius: 0,
+            shadow: None,
             shadow_radius: 0,
             shadow_color: [0.0, 0.0, 0.0, 0.0],
             shadow_offset_x: 0,
             shadow_offset_y: 0,
+            overview_shadows: true,
             blur: false,
             blur_radius: 0,
+            window_blur: None,
+            window_blur_radius: None,
+            shell_blur: None,
+            shell_blur_radius: None,
             transparency: false,
             opacity: 1.0,
             titlebars: false,

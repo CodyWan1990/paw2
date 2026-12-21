@@ -353,13 +353,22 @@ pub struct AppearanceConfig {
     pub focus_ring_width: i32,
     pub focus_ring_color: [f32; 4],
     pub corner_radius: i32,
+    /// Optional explicit window shadow toggle (`None` follows `shadow_radius > 0`).
+    pub shadow: Option<bool>,
     pub shadow_radius: i32,
     /// Premultiplied, so the shader can blend it without a second multiply.
     pub shadow_color: [f32; 4],
     pub shadow_offset_x: i32,
     pub shadow_offset_y: i32,
+    /// Workspace card shadows in the compositor overview.
+    pub overview_shadows: bool,
     pub blur: bool,
     pub blur_radius: i32,
+    /// Optional per-target blur overrides (`None` inherits `blur` / `blur_radius`).
+    pub window_blur: Option<bool>,
+    pub window_blur_radius: Option<i32>,
+    pub shell_blur: Option<bool>,
+    pub shell_blur_radius: Option<i32>,
     pub transparency: bool,
     pub opacity: f32,
     /// Bars Paw2 draws above windows that let it decorate them.
@@ -370,14 +379,52 @@ pub struct AppearanceConfig {
 }
 
 impl AppearanceConfig {
-    /// Blur needs both the switch and a non-zero radius to be worth compiling.
+    pub const DEFAULT_SHADOW_RADIUS: i32 = 12;
+
+    /// Effective blur radius for app windows.
+    pub fn effective_window_blur_radius(&self) -> i32 {
+        self.window_blur_radius.unwrap_or(self.blur_radius)
+    }
+
+    /// Effective blur radius for shell/layer surfaces.
+    pub fn effective_shell_blur_radius(&self) -> i32 {
+        self.shell_blur_radius.unwrap_or(self.blur_radius)
+    }
+
+    /// Whether app windows should receive compositor backdrop blur.
+    pub fn window_blur_enabled(&self) -> bool {
+        self.window_blur.unwrap_or(self.blur) && self.effective_window_blur_radius() > 0
+    }
+
+    /// Whether shell/layer surfaces should receive compositor backdrop blur.
+    pub fn shell_blur_enabled(&self) -> bool {
+        self.shell_blur.unwrap_or(self.blur) && self.effective_shell_blur_radius() > 0
+    }
+
+    /// Blur needs at least one target enabled with a non-zero radius to be worth compiling.
     pub fn blur_enabled(&self) -> bool {
-        self.blur && self.blur_radius > 0
+        self.window_blur_enabled() || self.shell_blur_enabled()
+    }
+
+    /// Effective window shadow radius. When `shadow = true` and `shadow_radius = 0`,
+    /// falls back to `DEFAULT_SHADOW_RADIUS` so enabling the toggle works immediately.
+    pub fn effective_shadow_radius(&self) -> i32 {
+        match self.shadow {
+            Some(false) => 0,
+            Some(true) => {
+                if self.shadow_radius > 0 {
+                    self.shadow_radius
+                } else {
+                    Self::DEFAULT_SHADOW_RADIUS
+                }
+            }
+            None => self.shadow_radius,
+        }
     }
 
     /// A shadow needs somewhere to fall and something to fall in.
     pub fn shadow_enabled(&self) -> bool {
-        self.shadow_radius > 0 && self.shadow_color[3] > 0.0
+        self.effective_shadow_radius() > 0 && self.shadow_color[3] > 0.0
     }
 
     /// Window opacity actually in effect; exactly 1.0 while transparency is off.
@@ -1122,13 +1169,19 @@ struct RawAppearance {
     focus_ring_width: u16,
     focus_ring_color: String,
     corner_radius: u16,
+    shadow: Option<bool>,
     shadow_radius: u16,
     shadow_color: String,
     shadow_opacity: f64,
     shadow_offset_x: i16,
     shadow_offset_y: i16,
+    overview_shadows: bool,
     blur: bool,
     blur_radius: u16,
+    window_blur: Option<bool>,
+    window_blur_radius: Option<u16>,
+    shell_blur: Option<bool>,
+    shell_blur_radius: Option<u16>,
     transparency: bool,
     opacity: f64,
     titlebars: bool,
@@ -1144,13 +1197,19 @@ impl Default for RawAppearance {
             focus_ring_width: 0,
             focus_ring_color: "#0b3d91".into(),
             corner_radius: 0,
+            shadow: None,
             shadow_radius: 0,
             shadow_color: "#000000".into(),
             shadow_opacity: 0.45,
             shadow_offset_x: 0,
             shadow_offset_y: 4,
+            overview_shadows: true,
             blur: false,
             blur_radius: 0,
+            window_blur: None,
+            window_blur_radius: None,
+            shell_blur: None,
+            shell_blur_radius: None,
             transparency: false,
             opacity: 1.0,
             titlebars: false,
@@ -1654,6 +1713,12 @@ fn parse_value(document: toml::Value) -> Result<Config, String> {
         );
     }
     at_most("appearance.blur_radius", raw.appearance.blur_radius, 64)?;
+    if let Some(radius) = raw.appearance.window_blur_radius {
+        at_most("appearance.window_blur_radius", radius, 64)?;
+    }
+    if let Some(radius) = raw.appearance.shell_blur_radius {
+        at_most("appearance.shell_blur_radius", radius, 64)?;
+    }
     at_most("appearance.corner_radius", raw.appearance.corner_radius, 64)?;
     at_most("appearance.shadow_radius", raw.appearance.shadow_radius, 64)?;
     finite_in(
@@ -1966,12 +2031,18 @@ fn parse_value(document: toml::Value) -> Result<Config, String> {
             focus_ring_width: raw.appearance.focus_ring_width.into(),
             focus_ring_color,
             corner_radius: raw.appearance.corner_radius.into(),
+            shadow: raw.appearance.shadow,
             shadow_radius: raw.appearance.shadow_radius.into(),
             shadow_color,
             shadow_offset_x: raw.appearance.shadow_offset_x.into(),
             shadow_offset_y: raw.appearance.shadow_offset_y.into(),
+            overview_shadows: raw.appearance.overview_shadows,
             blur: raw.appearance.blur,
             blur_radius: raw.appearance.blur_radius.into(),
+            window_blur: raw.appearance.window_blur,
+            window_blur_radius: raw.appearance.window_blur_radius.map(Into::into),
+            shell_blur: raw.appearance.shell_blur,
+            shell_blur_radius: raw.appearance.shell_blur_radius.map(Into::into),
             transparency: raw.appearance.transparency,
             opacity: raw.appearance.opacity as f32,
             titlebars: raw.appearance.titlebars,
@@ -2550,6 +2621,27 @@ mod tests {
         // Both switches independently disable their effect.
         let no_blur = EXAMPLE_CONFIG.edited("blur = true", "blur = false");
         assert!(!parse(&no_blur).unwrap().appearance.blur_enabled());
+        let window_blur_only = parse(&EXAMPLE_CONFIG.edited(
+            "blur = true",
+            "blur = false\nwindow_blur = true\nwindow_blur_radius = 10\nshell_blur = false",
+        ))
+        .unwrap();
+        assert!(window_blur_only.appearance.window_blur_enabled());
+        assert_eq!(window_blur_only.appearance.effective_window_blur_radius(), 10);
+        assert!(!window_blur_only.appearance.shell_blur_enabled());
+        assert!(window_blur_only.appearance.blur_enabled());
+
+        let explicit_shadow_on = parse("[appearance]\nshadow = true\nshadow_radius = 0\n").unwrap();
+        assert!(explicit_shadow_on.appearance.shadow_enabled());
+        assert_eq!(
+            explicit_shadow_on.appearance.effective_shadow_radius(),
+            AppearanceConfig::DEFAULT_SHADOW_RADIUS
+        );
+        let explicit_shadow_off =
+            parse(&EXAMPLE_CONFIG.edited("shadow_radius = 12", "shadow_radius = 12\nshadow = false"))
+                .unwrap();
+        assert!(!explicit_shadow_off.appearance.shadow_enabled());
+        assert_eq!(explicit_shadow_off.appearance.effective_shadow_radius(), 0);
         let opaque = EXAMPLE_CONFIG.edited("transparency = true", "transparency = false");
         assert_eq!(parse(&opaque).unwrap().appearance.window_opacity(), 1.0);
         let no_scanout =
