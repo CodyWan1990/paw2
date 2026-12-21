@@ -494,24 +494,21 @@ pub fn init(
 const SEAT_ATTEMPTS: u32 = 10;
 const SEAT_RETRY: Duration = Duration::from_millis(100);
 
+type Seat = (
+    LibSeatSession,
+    LibSeatSessionNotifier,
+    PathBuf,
+    DrmDeviceFd,
+    DrmDevice,
+    DrmDeviceNotifier,
+);
+
 /// Take the seat, open the GPU and become its DRM master, as one unit.
 ///
 /// Session and notifier are returned together on purpose: the notifier holds
 /// the only strong reference to the seat, so a caller that retries has to drop
 /// both to release it before trying again.
-fn take_seat(
-    configured: Option<PathBuf>,
-) -> Result<
-    (
-        LibSeatSession,
-        LibSeatSessionNotifier,
-        PathBuf,
-        DrmDeviceFd,
-        DrmDevice,
-        DrmDeviceNotifier,
-    ),
-    Box<dyn std::error::Error>,
-> {
+fn take_seat(configured: Option<PathBuf>) -> Result<Seat, Box<dyn std::error::Error>> {
     let (mut session, notifier) = LibSeatSession::new()?;
     let path = select_device(&session, configured)?;
     let fd = session.open(
@@ -717,11 +714,10 @@ pub fn select_cursor_icon(state: &mut Paw2, icon: CursorIcon) {
             &state.cursor_defaults,
             state.config.theme.cursor_theme.as_deref(),
             state.config.theme.cursor_size,
-        ) {
-            if let Some(cursor) = backend.cursor_cache.get(&icon) {
-                backend.cursor = Some(cursor.clone());
-                return;
-            }
+        ) && let Some(cursor) = backend.cursor_cache.get(&icon)
+        {
+            backend.cursor = Some(cursor.clone());
+            return;
         }
         needs_reload = true;
     });

@@ -2513,15 +2513,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            titlebar_family(&theme(Some("Inter"), Some("Sans 11"))).as_deref(),
+            titlebar_family(&theme(Some("Inter"), Some("Sans 11"))),
             Some("Inter")
         );
         assert_eq!(
-            titlebar_family(&theme(None, Some("Fira Sans 10.5"))).as_deref(),
+            titlebar_family(&theme(None, Some("Fira Sans 10.5"))),
             Some("Fira Sans")
         );
         assert_eq!(
-            titlebar_family(&theme(None, Some("Monofur"))).as_deref(),
+            titlebar_family(&theme(None, Some("Monofur"))),
             Some("Monofur")
         );
         assert_eq!(titlebar_family(&theme(None, None)), None);
